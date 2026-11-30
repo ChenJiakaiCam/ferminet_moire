@@ -84,6 +84,7 @@ class BilayerEwaldSum:
       alpha: Optional[float] = None,
       include_capacitor: bool = True,
       allow_charged_capacitor: bool = False,
+      same_charge_valleys: bool = False,
   ):
     """Initializes precomputed lattice and reciprocal-space Ewald tables.
 
@@ -139,16 +140,23 @@ class BilayerEwaldSum:
     self.dielectric_constant = float(dielectric_constant)
     self.include_capacitor = bool(include_capacitor)
     self.allow_charged_capacitor = bool(allow_charged_capacitor)
+    self.same_charge_valleys = bool(same_charge_valleys)
     
+    net_charge_imbalance = (
+        (self.n_electrons + self.n_holes) != 0
+        if self.same_charge_valleys
+        else (self.n_electrons != self.n_holes)
+    )
     if (
-        self.n_electrons != self.n_holes
+        net_charge_imbalance
         and self.interlayer_distance > 0.0
         and self.include_capacitor
         and not self.allow_charged_capacitor
     ):
       raise ValueError(
           f'Charge-imbalanced bilayer (n_electrons={self.n_electrons}, '
-          f'n_holes={self.n_holes}) with interlayer_distance='
+          f'n_holes={self.n_holes}, same_charge_valleys='
+          f'{self.same_charge_valleys}) with interlayer_distance='
           f'{self.interlayer_distance} > 0 has an ambiguous G=0 capacitor '
           'energy unless the neutralizing-background convention is specified. '
           'Set include_capacitor=False for per-layer neutralizing backgrounds, '
@@ -361,13 +369,16 @@ class BilayerEwaldSum:
     inv_eps = 1.0 / self.dielectric_constant
     u_ee = inv_eps * self._coplanar_energy(pos_e)
     u_hh = inv_eps * self._coplanar_energy(pos_h)
-    u_eh = inv_eps * self._interlayer_energy(pos_e, pos_h)
+    inter_sign = -1.0 if self.same_charge_valleys else 1.0
+    u_eh = (inter_sign * inv_eps) * self._interlayer_energy(pos_e, pos_h)
     return u_ee, u_hh, u_eh
   
   
   def energy(self, positions: jnp.ndarray) -> jnp.ndarray:
     """Evaluates total screened Coulomb energy ``U_ee + U_hh + U_eh``."""
     coords = jnp.reshape(positions, (self.n_electrons + self.n_holes, 2))
+    if self.same_charge_valleys and self.interlayer_distance == 0.0:
+      return (1.0 / self.dielectric_constant) * self._coplanar_energy(coords)
     pos_e = coords[: self.n_electrons]
     pos_h = coords[self.n_electrons :]
     u_ee, u_hh, u_eh = self.components(pos_e, pos_h)
@@ -384,12 +395,13 @@ def make_bilayer_ewald_potential(
     alpha: Optional[float] = None,
     include_capacitor: bool = True,
     allow_charged_capacitor: bool = False,
+    same_charge_valleys: bool = False,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
   """Creates a callable evaluating the 2D-periodic bilayer Coulomb energy.
 
   Args:
     lattice: Shape ``(2, 2)`` simulation supercell matrix (columns are vectors).
-    nspins: Sequence ``(n_electrons, n_holes)``.
+    nspins: Sequence ``(n_electrons, n_holes)`` or 4-channel spin/valley tuple.
     interlayer_distance: Out-of-plane separation ``d >= 0`` in Bohr.
     dielectric_constant: Relative dielectric constant ``epsilon_r > 0``.
     ewald_gmax: Reciprocal-space integer cutoff per direction.
@@ -398,6 +410,8 @@ def make_bilayer_ewald_potential(
     include_capacitor: Whether to include the ``G = 0`` capacitor term.
     allow_charged_capacitor: Whether to permit ``include_capacitor=True`` when
       ``n_electrons != n_holes`` and ``interlayer_distance > 0``.
+    same_charge_valleys: If True, treats both carrier blocks as repulsive
+      like-charge electrons (e.g. two valleys ``+-Q_1`` and ``+-Q_2``).
 
   Returns:
     Callable ``potential_fn(positions) -> scalar`` returning ``U_ee + U_hh + U_eh``.
@@ -412,6 +426,7 @@ def make_bilayer_ewald_potential(
       alpha=alpha,
       include_capacitor=include_capacitor,
       allow_charged_capacitor=allow_charged_capacitor,
+      same_charge_valleys=same_charge_valleys,
   )
   return ewald.energy
     

@@ -1,0 +1,24 @@
+"""Strained 0-deg P-MoSe2 two-valley +-Q_1/+-Q_2 config (nu=5, unpolarized, 2x2, 3e/cell in +-Q_1 + 2e/cell in +-Q_2, delta_t=+9 meV, 1x1 primitive-cell ae features, eta=0.28, no Kaxiras)."""
+
+from ferminet.configs import tmose2_0deg_cb_wigner
+import ml_collections
+
+finalize = tmose2_0deg_cb_wigner.finalize
+
+
+def get_config() -> ml_collections.ConfigDict:
+  """Returns ConfigDict for strained two-valley 0-deg tMoSe2 at nu=5 (2x2, primitive_lattice ae, nspins=(6,6,4,4))."""
+  return tmose2_0deg_cb_wigner.build_preset_config(
+      nu=5.0,
+      supercell_matrix=((2, 0), (0, 2)),
+      config_module='.tmose2_0deg_cb_nu5_unpol_2x2_q1q2_dt9_primlat_eta0p28_nokax',
+      valley_index=2,
+      valley_index_q2=1,
+      delta_t_mev=9.0,
+      delta_t_q2_mev=9.0,
+      two_valley=True,
+      q1_electrons_per_cell=3,
+      eta_pinning=0.28,
+      deformation_model='none',
+      include_heterostrain_deformation=False,
+  )
