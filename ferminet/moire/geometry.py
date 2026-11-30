@@ -473,6 +473,10 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
       validate_fourier_gvectors_commensurate(
           le_kwargs['fourier_gvectors_h'], sim_lattice
       )
+    if is_aniso and le_kwargs.get('fourier_gvectors_q2') is not None:
+      validate_fourier_gvectors_commensurate(
+          le_kwargs['fourier_gvectors_q2'], sim_lattice
+      )
 
     with _mutable_cfg(cfg):
       cfg.system.lattice = sim_lattice
@@ -952,10 +956,6 @@ def moire_energy_scale(
     raise ValueError(
         'mass_tensor_e and mass_tensor_h require anisotropic=True.'
     )
-  if mass_tensor_e is not None and mass_tensor_h is not None:
-    raise ValueError(
-        'Anisotropic mass tensor is supported on at most one layer.'
-    )
 
   m_e, m_h = _resolve_scalar_layer_masses(
       mass_e=mass_e,
@@ -1061,11 +1061,14 @@ def _validate_no_anisotropic_fields_when_disabled(cfg: Any) -> None:
       'moire_gvectors_h',
       'fourier_gvectors_e',
       'fourier_gvectors_h',
+      'fourier_gvectors_q2',
       'fourier_amps_e',
       'fourier_amps_h',
+      'fourier_amps_q2',
       'mass_tensor',
       'mass_tensor_e',
       'mass_tensor_h',
+      'mass_tensor_q2',
   )
   for name in aniso_fields:
     if _lookup_aniso_field(name, mcfg, sys_cfg, le_kwargs) is not None:
@@ -1092,24 +1095,24 @@ def _route_single_layer_quantity(
     equal_fn: Any,
     fallback_layer: Optional[str] = None,
 ) -> Tuple[Any, Any]:
-  """Routes a generic or layer-specific quantity onto the active moire layer."""
-  if val_e is not None and val_h is not None:
-    raise ValueError(
-        f'When anisotropic=True, {label} may only be set on one layer '
-        f'(not both {label}_e and {label}_h).'
-    )
-  if has_v_e and val_h is not None:
-    raise ValueError(
-        f'Cannot set {label}_h when moire potential is active on the electron '
-        'layer (v_e != 0).'
-    )
-  if has_v_h and val_e is not None:
-    raise ValueError(
-        f'Cannot set {label}_e when moire potential is active on the hole '
-        'layer (v_h != 0).'
-    )
+  """Routes a generic or layer-specific quantity onto carrier layers."""
   if generic_val is None:
     return val_e, val_h
+
+  if has_v_e and has_v_h:
+    if label == 'moire_gvectors':
+      if val_e is not None and not equal_fn(generic_val, val_e):
+        raise ValueError(f'Conflicting {label} and {label}_e values.')
+      if val_h is not None and not equal_fn(generic_val, val_h):
+        raise ValueError(f'Conflicting {label} and {label}_h values.')
+      return (
+          generic_val if val_e is None else val_e,
+          generic_val if val_h is None else val_h,
+      )
+    raise ValueError(
+        f'Ambiguous generic {label} when both carrier layers are active; '
+        f'specify {label}_e and {label}_h.'
+    )
 
   target = (
       'e'
@@ -1119,16 +1122,16 @@ def _route_single_layer_quantity(
   if target == 'e':
     if val_e is not None and not equal_fn(generic_val, val_e):
       raise ValueError(f'Conflicting {label} and {label}_e values.')
-    return generic_val, None
+    return generic_val, val_h
   if target == 'h':
     if val_h is not None and not equal_fn(generic_val, val_h):
       raise ValueError(f'Conflicting {label} and {label}_h values.')
-    return None, generic_val
-  if val_e is not None:
+    return val_e, generic_val
+  if val_e is not None and val_h is None:
     if not equal_fn(generic_val, val_e):
       raise ValueError(f'Conflicting {label} and {label}_e values.')
     return val_e, None
-  if val_h is not None:
+  if val_h is not None and val_e is None:
     if not equal_fn(generic_val, val_h):
       raise ValueError(f'Conflicting {label} and {label}_h values.')
     return None, val_h
@@ -1368,8 +1371,8 @@ def _extract_aniso_mass_tensors(
     has_v_h: bool,
     fallback_layer: Optional[str],
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-  """Extracts and validates single-layer 2x2 mass tensors."""
-  mt_keys = ('mass_tensor', 'mass_tensor_e', 'mass_tensor_h')
+  """Extracts and validates carrier 2x2 mass tensors."""
+  mt_keys = ('mass_tensor', 'mass_tensor_e', 'mass_tensor_h', 'mass_tensor_q2')
   has_direct_mt = any(
       (mcfg is not None and k in mcfg and mcfg.get(k) is not None)
       or (sys_cfg is not None and k in sys_cfg and sys_cfg.get(k) is not None)
@@ -1391,6 +1394,7 @@ def _extract_aniso_mass_tensors(
   raw_gen = _lookup_aniso_field('mass_tensor', mcfg, sys_cfg, eff_le)
   raw_e = _lookup_aniso_field('mass_tensor_e', mcfg, sys_cfg, eff_le)
   raw_h = _lookup_aniso_field('mass_tensor_h', mcfg, sys_cfg, eff_le)
+  raw_q2 = _lookup_aniso_field('mass_tensor_q2', mcfg, sys_cfg, eff_le)
   if mcfg is not None:
     if (
         mcfg.get('mass_e') is not None
@@ -1422,6 +1426,11 @@ def _extract_aniso_mass_tensors(
       if raw_h is not None
       else None
   )
+  if raw_q2 is not None:
+    mt_q2 = validate_mass_tensor_2d(raw_q2, name='mass_tensor_q2')
+    if mt_h is not None and not np.allclose(mt_h, mt_q2):
+      raise ValueError('Conflicting mass_tensor_h and mass_tensor_q2.')
+    mt_h = mt_q2
   return _route_single_layer_quantity(
       mt_gen,
       mt_e,
@@ -1512,11 +1521,32 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
   fg_e, fa_e, fp_e = _resolve_fourier_layer_from_config(
       'e', mcfg, sys_cfg, le_kwargs
   )
-  fg_h, fa_h, fp_h = _resolve_fourier_layer_from_config(
+  fg_h_only, fa_h_only, fp_h_only = _resolve_fourier_layer_from_config(
       'h', mcfg, sys_cfg, le_kwargs
   )
+  fg_q2, fa_q2, fp_q2 = _resolve_fourier_layer_from_config(
+      'q2', mcfg, sys_cfg, le_kwargs
+  )
+  if fg_h_only is not None and fg_q2 is not None:
+    raise ValueError(
+        'Specify either fourier_*_h or fourier_*_q2 for the second carrier '
+        'block, not both.'
+    )
   fc_e = _resolve_fourier_const_from_config('e', mcfg, sys_cfg, le_kwargs)
-  fc_h = _resolve_fourier_const_from_config('h', mcfg, sys_cfg, le_kwargs)
+  fc_h_only = _resolve_fourier_const_from_config('h', mcfg, sys_cfg, le_kwargs)
+  fc_q2 = _resolve_fourier_const_from_config('q2', mcfg, sys_cfg, le_kwargs)
+  if fc_h_only != 0.0 and fc_q2 != 0.0:
+    raise ValueError('Specify either fourier_const_h or fourier_const_q2, not both.')
+  use_q2_keys = (
+      fg_q2 is not None
+      or _lookup_aniso_field('mass_tensor_q2', mcfg, sys_cfg, le_kwargs) is not None
+      or bool(le_kwargs.get('same_charge_valleys', False))
+      or bool(mcfg is not None and mcfg.get('two_valley', False))
+  )
+  fg_h = fg_q2 if fg_q2 is not None else fg_h_only
+  fa_h = fa_q2 if fg_q2 is not None else fa_h_only
+  fp_h = fp_q2 if fg_q2 is not None else fp_h_only
+  fc_h = fc_q2 if (fg_q2 is not None or fc_q2 != 0.0) else fc_h_only
   has_fourier_e = bool(
       fa_e is not None and np.any(np.asarray(fa_e, dtype=np.float64) != 0.0)
   )
@@ -1528,11 +1558,6 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
   has_v1_h = bool(np.any(np.asarray(v_h, dtype=np.float64) != 0.0))
   has_v_e = has_v1_e or has_fourier_e
   has_v_h = has_v1_h or has_fourier_h
-  if has_v_e and has_v_h:
-    raise ValueError(
-        'When anisotropic=True, moire potential may only be active on one '
-        'layer (either electron or hole layer, not both).'
-    )
 
   g_gen, g_e_in, g_h_in = _resolve_gvecs_with_units(mcfg, sys_cfg, le_kwargs)
   fallback_layer = (
@@ -1729,8 +1754,14 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
         'moire_gvectors_h': _as_nested_float_tuple(gvecs_h),
         'gvector_units': 'bohr^-1',
         'mass_tensor_e': _as_nested_float_tuple(mass_tensor_e),
-        'mass_tensor_h': _as_nested_float_tuple(mass_tensor_h),
+        'mass_tensor_h': (
+            None if use_q2_keys else _as_nested_float_tuple(mass_tensor_h)
+        ),
     })
+    if use_q2_keys:
+      le_kwargs['mass_tensor_q2'] = _as_nested_float_tuple(mass_tensor_h)
+    else:
+      le_kwargs.pop('mass_tensor_q2', None)
     if fg_e is not None:
       le_kwargs.update({
           'fourier_gvectors_e': _as_nested_float_tuple(fg_e),
@@ -1747,18 +1778,44 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
       ):
         le_kwargs.pop(k, None)
     if fg_h is not None:
-      le_kwargs.update({
-          'fourier_gvectors_h': _as_nested_float_tuple(fg_h),
-          'fourier_amps_h': fa_h,
-          'fourier_phases_h': fp_h,
-          'fourier_const_h': fc_h,
-      })
+      if use_q2_keys:
+        for k in (
+            'fourier_gvectors_h',
+            'fourier_amps_h',
+            'fourier_phases_h',
+            'fourier_const_h',
+        ):
+          le_kwargs.pop(k, None)
+        le_kwargs.update({
+            'fourier_gvectors_q2': _as_nested_float_tuple(fg_h),
+            'fourier_amps_q2': fa_h,
+            'fourier_phases_q2': fp_h,
+            'fourier_const_q2': fc_h,
+        })
+      else:
+        for k in (
+            'fourier_gvectors_q2',
+            'fourier_amps_q2',
+            'fourier_phases_q2',
+            'fourier_const_q2',
+        ):
+          le_kwargs.pop(k, None)
+        le_kwargs.update({
+            'fourier_gvectors_h': _as_nested_float_tuple(fg_h),
+            'fourier_amps_h': fa_h,
+            'fourier_phases_h': fp_h,
+            'fourier_const_h': fc_h,
+        })
     else:
       for k in (
           'fourier_gvectors_h',
           'fourier_amps_h',
           'fourier_phases_h',
           'fourier_const_h',
+          'fourier_gvectors_q2',
+          'fourier_amps_q2',
+          'fourier_phases_q2',
+          'fourier_const_q2',
       ):
         le_kwargs.pop(k, None)
     le_kwargs.pop('moire_gvectors', None)
@@ -1901,6 +1958,11 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
   fg_h, fa_h, _ = _resolve_fourier_layer_from_config(
       'h', mcfg, sys_cfg, le_kwargs
   )
+  fg_q2, fa_q2, _ = _resolve_fourier_layer_from_config(
+      'q2', mcfg, sys_cfg, le_kwargs
+  )
+  if fg_h is None and fg_q2 is not None:
+    fg_h, fa_h = fg_q2, fa_q2
   has_v_e = bool(np.any(np.asarray(raw_v_e, dtype=np.float64) != 0.0)) or bool(
       fa_e is not None and np.any(np.asarray(fa_e, dtype=np.float64) != 0.0)
   )

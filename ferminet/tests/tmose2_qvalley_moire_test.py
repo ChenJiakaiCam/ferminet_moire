@@ -573,27 +573,176 @@ class TMoSe2QValleyMoireTest(parameterized.TestCase):
     self.assertLess(e_mx, e_xm)
     self.assertLess(e_xm, e_dw3)
 
-    # 3. All 8 strained & unstrained production presets resolve cleanly:
+    # 3. All 17 JUPITER strained, unstrained, eta=0.28, and two-valley presets resolve cleanly:
     expected = (
-        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9', (8, 8, 0, 0), False),
-        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9', (9, 9, 0, 0), False),
-        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9', (9, 9, 0, 0), False),
-        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9', (12, 12, 0, 0), False),
-        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_unstrained', (8, 8, 0, 0), True),
-        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_unstrained', (9, 9, 0, 0), True),
-        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_unstrained', (9, 9, 0, 0), True),
-        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9_unstrained', (12, 12, 0, 0), True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4', (8, 8, 0, 0), False, 0, 0.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2', (8, 8, 0, 0), False, 2, 0.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2', (9, 9, 0, 0), False, 2, 0.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu3_unpol_3x3_valley2_dt9', (14, 13, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9', (12, 12, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_unstrained', (8, 8, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_unstrained', (9, 9, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_unstrained', (9, 9, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
+        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9_unstrained', (12, 12, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_eta0p28_nokax', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
+        ('tmose2_0deg_cb_nu4_unpol_2x2_q1q2_dt9_eta0p28_nokax', (6, 6, 2, 2), False, 2, 9.0, 2.535306e-6, False, 0.001, True),
+        ('tmose2_0deg_cb_nu5_unpol_2x2_q1q2_dt9_eta0p28_nokax', (6, 6, 4, 4), False, 2, 9.0, 2.535306e-6, False, 0.001, True),
     )
-    for mod_stem, nspins_exp, is_unstr in expected:
+    for (
+        mod_stem,
+        nspins_exp,
+        is_unstr,
+        v_idx,
+        dt_exp,
+        es_exp,
+        clip_med_exp,
+        damp_exp,
+        two_val_exp,
+    ) in expected:
       mod = importlib.import_module(f'ferminet.configs.{mod_stem}')
       cfg = base_config.resolve(mod.get_config())
       self.assertEqual(tuple(cfg.system.electrons), nspins_exp)
       self.assertEqual(bool(cfg.system.moire.unstrained), is_unstr)
-      self.assertEqual(int(cfg.system.moire.valley_index), 2)
-      self.assertAlmostEqual(float(cfg.system.moire.delta_t_mev), 9.0)
-      self.assertEqual(
-          len(cfg.system.make_local_energy_kwargs['fourier_amps_e']), 312
+      self.assertEqual(int(cfg.system.moire.valley_index), v_idx)
+      self.assertAlmostEqual(float(cfg.system.moire.delta_t_mev), dt_exp)
+      self.assertAlmostEqual(float(cfg.optim.energy_scale), es_exp, delta=5e-11)
+      self.assertEqual(bool(cfg.optim.clip_median), clip_med_exp)
+      self.assertAlmostEqual(float(cfg.optim.kfac.damping), damp_exp)
+      le_kw = cfg.system.make_local_energy_kwargs
+      self.assertEqual(len(le_kw['fourier_amps_e']), 312)
+      if two_val_exp:
+        self.assertTrue(bool(le_kw['same_charge_valleys']))
+        self.assertEqual(len(le_kw['fourier_amps_q2']), 312)
+        self.assertIsNotNone(le_kw['mass_tensor_q2'])
+
+  def test_two_valley_same_charge_ewald_and_dual_mass_tensor_local_energy(self):
+    """Checks same_charge_valleys Ewald repulsion and two-valley mass tensors."""
+    from ferminet.moire import ewald as moire_ewald
+
+    x64_prev = jax.config.jax_enable_x64
+    jax.config.update('jax_enable_x64', True)
+    try:
+      model = tmose2_continuum.build_tmose2_continuum_model(
+          nu_filling=4.0,
+          eta_pinning=0.28,
+          deformation_model='none',
+          include_heterostrain_deformation=False,
+          delta_t_mev=9.0,
+          delta_t_q2_mev=9.0,
+          fourier_cutoff=8,
+          grid_n=64,
       )
+      prim = model.primitive_lattice_bohr
+      sim = geometry.supercell_lattice(prim, np.array([[2, 0], [0, 1]]))
+      vq1 = model.valleys[2]
+      vq2 = model.valleys[1]
+
+      rng = np.random.default_rng(123)
+      pos = jnp.asarray(rng.normal(scale=90.0, size=(8,)), dtype=jnp.float64)
+
+      ew_two_val = moire_ewald.BilayerEwaldSum(
+          lattice=sim,
+          nspins=(1, 1, 1, 1),
+          interlayer_distance=0.0,
+          dielectric_constant=3.73,
+          ewald_gmax=24,
+          include_capacitor=False,
+          allow_charged_capacitor=True,
+          same_charge_valleys=True,
+      )
+      ew_single = moire_ewald.BilayerEwaldSum(
+          lattice=sim,
+          nspins=(4, 0, 0, 0),
+          interlayer_distance=0.0,
+          dielectric_constant=3.73,
+          ewald_gmax=24,
+          include_capacitor=False,
+          allow_charged_capacitor=True,
+      )
+      e_tot_2v = float(ew_two_val.energy(pos))
+      e_tot_1v = float(ew_single.energy(pos))
+      u_ee, u_hh, u_eh = ew_two_val.components(
+          pos.reshape(4, 2)[:2], pos.reshape(4, 2)[2:]
+      )
+      self.assertAlmostEqual(e_tot_2v, e_tot_1v, places=14)
+      self.assertAlmostEqual(
+          float(u_ee + u_hh + u_eh), e_tot_1v, places=14
+      )
+
+      # Dual-valley anisotropic local_energy matches folx vs default:
+      nspins = (1, 1, 1, 1)
+      charges = jnp.zeros((1,), dtype=jnp.float64)
+      atoms = jnp.zeros((1, 2), dtype=jnp.float64)
+      fl = pbc_feature_layer.make_pbc_feature_layer(
+          natoms=1,
+          nspins=nspins,
+          ndim=2,
+          lattice=sim,
+          include_r_ae=False,
+          interlayer_distance=0.0,
+          distance_scale=geometry.average_lattice_period(prim),
+      )
+      env = pbc_envelopes.make_multiwave_envelope(
+          pbc_envelopes.make_kpoints(sim, nspins, ndim=2)
+      )
+      net = networks.make_fermi_net(
+          nspins,
+          charges,
+          ndim=2,
+          lattice=sim,
+          determinants=2,
+          envelope=env,
+          feature_layer=fl,
+          jastrow='none',
+          full_det=True,
+          hidden_dims=((12, 4),),
+      )
+      params = net.init(jax.random.PRNGKey(5))
+      spins = jnp.array([1.0, -1.0, 1.0, -1.0], dtype=jnp.float64)
+      data = networks.FermiNetData(
+          positions=pos, spins=spins, atoms=atoms, charges=charges
+      )
+      common_kw = dict(
+          f=net.apply,
+          charges=charges,
+          nspins=nspins,
+          ndim=2,
+          lattice=sim,
+          moire_lattice=prim,
+          masses=(0.78, 0.78),
+          dielectric_constant=3.73,
+          ewald_gmax=24,
+          include_capacitor=False,
+          allow_charged_capacitor=True,
+          anisotropic=True,
+          mass_tensor_e=vq1.mass_tensor_m0,
+          mass_tensor_q2=vq2.mass_tensor_m0,
+          fourier_gvectors_e=vq1.fourier_gvectors_bohr_inv,
+          fourier_amps_e=vq1.fourier_amps_hartree,
+          fourier_phases_e=vq1.fourier_phases_rad,
+          fourier_const_e=0.0,
+          fourier_gvectors_q2=vq2.fourier_gvectors_bohr_inv,
+          fourier_amps_q2=vq2.fourier_amps_hartree,
+          fourier_phases_q2=vq2.fourier_phases_rad,
+          fourier_const_q2=float(
+              vq2.mean_energy_hartree - vq1.mean_energy_hartree
+          ),
+          same_charge_valleys=True,
+      )
+      el_folx, _ = moire_hamiltonian.local_energy(
+          laplacian_method='folx', **common_kw
+      )(params, jax.random.PRNGKey(0), data)
+      el_def, _ = moire_hamiltonian.local_energy(
+          laplacian_method='default', **common_kw
+      )(params, jax.random.PRNGKey(0), data)
+      self.assertAlmostEqual(float(el_folx), float(el_def), places=12)
+    finally:
+      jax.config.update('jax_enable_x64', x64_prev)
 
   def test_tmose2_end_to_end_train_step(self):
     """Runs end-to-end VMC step (nu=2 on 1x1 LLL cell, jastrow='none')."""

@@ -554,6 +554,7 @@ def build_tmose2_continuum_model(
     a2_nm: Sequence[float] = STM_A2_NM,
     grid_n: int = 64,
     delta_t_mev: float = 0.0,
+    delta_t_q2_mev: float = 0.0,
     include_piezo: bool = True,
     include_ferroelectric: bool = True,
     ez_use_cell_area: bool = False,
@@ -561,17 +562,23 @@ def build_tmose2_continuum_model(
 ) -> TMoSe2ContinuumModel:
   """Builds the 0-deg P-MoSe2 continuum model and Fourier expansion.
 
-  When ``delta_t_mev == 0`` and ``deterministic_valley_order`` is False, valleys
-  in ``model.valleys`` are sorted by ascending lowest Gamma-point Bloch miniband
-  energy ``gamma_energies_mev[0]`` (with absolute offsets retained), so
+  When ``delta_t_mev == 0``, ``delta_t_q2_mev == 0``, and
+  ``deterministic_valley_order`` is False, valleys in ``model.valleys`` are
+  sorted by ascending lowest Gamma-point Bloch miniband energy
+  ``gamma_energies_mev[0]`` (with absolute offsets retained), so
   ``model.valleys[0]`` is Ferreira index 3 on the STM lattice. When
-  ``delta_t_mev != 0`` or ``deterministic_valley_order`` is True, valleys are
-  ordered deterministically as ``(Ferreira 3, Ferreira 2, Ferreira 1 = +-Q_1)``
-  so ``valley_index = 2`` always selects ``+-Q_1``.
+  ``delta_t_mev != 0``, ``delta_t_q2_mev != 0``, or
+  ``deterministic_valley_order`` is True, valleys are ordered deterministically
+  as ``(Ferreira 3, Ferreira 2 = +-Q_2, Ferreira 1 = +-Q_1)`` so
+  ``valley_index = 2`` always selects ``+-Q_1`` and ``valley_index = 1`` selects
+  ``+-Q_2``.
   """
   dt_val = float(delta_t_mev)
+  dt_q2_val = float(delta_t_q2_mev)
   if not np.isfinite(dt_val):
     raise ValueError(f'delta_t_mev must be finite, got {delta_t_mev!r}.')
+  if not np.isfinite(dt_q2_val):
+    raise ValueError(f'delta_t_q2_mev must be finite, got {delta_t_q2_mev!r}.')
   fourier_cutoff = int(fourier_cutoff)
   if fourier_cutoff < 1 or fourier_cutoff >= grid_n // 2:
     raise ValueError(
@@ -696,6 +703,9 @@ def build_tmose2_continuum_model(
     if f_idx == 1 and abs(dt_val) > 1e-12:
       t1_scale = (11.0 + dt_val) / 11.0
       t2_scale = (11.0 - dt_val) / 11.0
+    elif f_idx == 2 and abs(dt_q2_val) > 1e-12:
+      t1_scale = (11.0 + dt_q2_val) / 11.0
+      t2_scale = (11.0 - dt_q2_val) / 11.0
     else:
       t1_scale = 1.0
       t2_scale = 1.0
@@ -776,7 +786,11 @@ def build_tmose2_continuum_model(
         )
     )
 
-  if abs(dt_val) <= 1e-12 and not bool(deterministic_valley_order):
+  if (
+      abs(dt_val) <= 1e-12
+      and abs(dt_q2_val) <= 1e-12
+      and not bool(deterministic_valley_order)
+  ):
     valley_list.sort(key=lambda v: (v.gamma_energies_mev[0], v.min_energy_mev))
   else:
     _order_map = {3: 0, 2: 1, 1: 2}

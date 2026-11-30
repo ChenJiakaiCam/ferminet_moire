@@ -134,11 +134,6 @@ def _particle_inverse_mass_blocks(
     raise ValueError(
         f'Anisotropic mass tensor requires ndim=2, got ndim={ndim}.'
     )
-  if mass_tensor_e is not None and mass_tensor_h is not None:
-    raise ValueError(
-        'Anisotropic mass tensor is currently supported on at most one layer '
-        '(either mass_tensor_e or mass_tensor_h, not both).'
-    )
   n_e, n_h = geometry.layer_particle_counts(nspins)
   masses_seq = list(masses)
   if len(nspins) == 4 and len(masses_seq) == 2:
@@ -847,7 +842,7 @@ def _make_anisotropic_moire_potential(
     fourier_phases_h: Optional[ScalarOrSequence] = None,
     fourier_const_h: float = 0.0,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
-  """Builds single-layer anisotropic (1st-shell and/or multi-harmonic Fourier) moire potential."""
+  """Builds anisotropic (1st-shell and/or multi-harmonic Fourier) moire potential."""
   fc_e = float(fourier_const_e)
   fc_h = float(fourier_const_h)
   if not (np.isfinite(fc_e) and np.isfinite(fc_h)):
@@ -866,11 +861,6 @@ def _make_anisotropic_moire_potential(
   has_f_h = bool((fa_h is not None and np.any(fa_h != 0.0)) or fc_h != 0.0)
   has_v_e = has_v1_e or has_f_e
   has_v_h = has_v1_h or has_f_h
-  if has_v_e and has_v_h:
-    raise ValueError(
-        'When anisotropic=True, moire potential may only be active on one '
-        'layer (either electron or hole layer, not both).'
-    )
 
   g_gen = (
       geometry.validate_anisotropic_gvectors(
@@ -893,23 +883,17 @@ def _make_anisotropic_moire_potential(
       if moire_gvectors_h is not None
       else None
   )
-  if g_e is not None and g_h is not None:
-    raise ValueError(
-        'When anisotropic=True, specify at most one of moire_gvectors_e or '
-        'moire_gvectors_h.'
-    )
-  if has_v_e and g_h is not None:
-    raise ValueError(
-        'Cannot set moire_gvectors_h when electron moire potential is active '
-        '(v_e != 0 or fourier_amps_e != 0).'
-    )
-  if has_v_h and g_e is not None:
-    raise ValueError(
-        'Cannot set moire_gvectors_e when hole moire potential is active '
-        '(v_h != 0 or fourier_amps_h != 0).'
-    )
   if g_gen is not None:
-    if has_v_e or (not has_v_h and g_e is not None):
+    if has_v_e and has_v_h:
+      if g_e is not None and not np.allclose(g_gen, g_e):
+        raise ValueError('Conflicting moire_gvectors and moire_gvectors_e.')
+      if g_h is not None and not np.allclose(g_gen, g_h):
+        raise ValueError('Conflicting moire_gvectors and moire_gvectors_h.')
+      if g_e is None:
+        g_e = g_gen
+      if g_h is None:
+        g_h = g_gen
+    elif has_v_e or (not has_v_h and g_e is not None):
       if g_e is not None and not np.allclose(g_gen, g_e):
         raise ValueError('Conflicting moire_gvectors and moire_gvectors_e.')
       g_e = g_gen
@@ -1008,6 +992,10 @@ def make_moire_potential(
     fourier_amps_h: Optional[Sequence[float] | geometry.Array] = None,
     fourier_phases_h: Optional[ScalarOrSequence] = None,
     fourier_const_h: float = 0.0,
+    fourier_gvectors_q2: Optional[geometry.Array] = None,
+    fourier_amps_q2: Optional[Sequence[float] | geometry.Array] = None,
+    fourier_phases_q2: Optional[ScalarOrSequence] = None,
+    fourier_const_q2: float = 0.0,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
   """Builds a callable evaluating the electron + hole moire potential energy.
 
@@ -1057,6 +1045,27 @@ def make_moire_potential(
         f'offset_e and offset_h must have shape (2,), got {offset_e_arr.shape} '
         f'and {offset_h_arr.shape}.'
     )
+
+  if (
+      fourier_gvectors_q2 is not None
+      or fourier_amps_q2 is not None
+      or fourier_phases_q2 is not None
+      or float(fourier_const_q2) != 0.0
+  ):
+    if (
+        fourier_gvectors_h is not None
+        or fourier_amps_h is not None
+        or fourier_phases_h is not None
+        or float(fourier_const_h) != 0.0
+    ):
+      raise ValueError(
+          'Specify either fourier_*_h or fourier_*_q2 for the second carrier '
+          'block, not both.'
+      )
+    fourier_gvectors_h = fourier_gvectors_q2
+    fourier_amps_h = fourier_amps_q2
+    fourier_phases_h = fourier_phases_q2
+    fourier_const_h = fourier_const_q2
 
   if not anisotropic:
     if (
@@ -1157,33 +1166,32 @@ def _resolve_local_energy_mass_tensors(
     mass_tensor_h: Optional[geometry.Array],
     fourier_amps_e: Optional[Sequence[float] | geometry.Array] = None,
     fourier_amps_h: Optional[Sequence[float] | geometry.Array] = None,
+    mass_tensor_q2: Optional[geometry.Array] = None,
+    fourier_amps_q2: Optional[Sequence[float] | geometry.Array] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-  """Validates and routes single-layer mass tensors for ``local_energy``."""
+  """Validates and routes carrier mass tensors for ``local_energy``."""
   if not anisotropic:
     if (
         mass_tensor is not None
         or mass_tensor_e is not None
         or mass_tensor_h is not None
+        or mass_tensor_q2 is not None
     ):
       raise ValueError(
-          'mass_tensor, mass_tensor_e, and mass_tensor_h require '
-          'anisotropic=True.'
+          'mass_tensor, mass_tensor_e, mass_tensor_h, and mass_tensor_q2 '
+          'require anisotropic=True.'
       )
     return None, None
 
+  eff_fa_h = fourier_amps_q2 if fourier_amps_q2 is not None else fourier_amps_h
   has_v_e = bool(np.any(np.asarray(v_e, dtype=np.float64) != 0.0)) or bool(
       fourier_amps_e is not None
       and np.any(np.asarray(fourier_amps_e, dtype=np.float64) != 0.0)
   )
   has_v_h = bool(np.any(np.asarray(v_h, dtype=np.float64) != 0.0)) or bool(
-      fourier_amps_h is not None
-      and np.any(np.asarray(fourier_amps_h, dtype=np.float64) != 0.0)
+      eff_fa_h is not None
+      and np.any(np.asarray(eff_fa_h, dtype=np.float64) != 0.0)
   )
-  if has_v_e and has_v_h:
-    raise ValueError(
-        'When anisotropic=True, moire potential may only be active on one '
-        'layer (either electron or hole layer, not both).'
-    )
 
   mt_gen = (
       geometry.validate_mass_tensor_2d(mass_tensor, name='mass_tensor')
@@ -1200,22 +1208,20 @@ def _resolve_local_energy_mass_tensors(
       if mass_tensor_h is not None
       else None
   )
-  if mt_e is not None and mt_h is not None:
-    raise ValueError(
-        'Anisotropic mass tensor is currently supported on at most one layer '
-        '(either mass_tensor_e or mass_tensor_h, not both).'
+  if mass_tensor_q2 is not None:
+    mt_q2 = geometry.validate_mass_tensor_2d(
+        mass_tensor_q2, name='mass_tensor_q2'
     )
-  if has_v_e and mt_h is not None:
-    raise ValueError(
-        'Cannot set mass_tensor_h when moire potential is active on the '
-        'electron layer (v_e != 0).'
-    )
-  if has_v_h and mt_e is not None:
-    raise ValueError(
-        'Cannot set mass_tensor_e when moire potential is active on the '
-        'hole layer (v_h != 0).'
-    )
+    if mt_h is not None and not np.allclose(mt_h, mt_q2):
+      raise ValueError('Conflicting mass_tensor_h and mass_tensor_q2.')
+    mt_h = mt_q2
+
   if mt_gen is not None:
+    if has_v_e and has_v_h:
+      raise ValueError(
+          'Ambiguous generic mass_tensor when both carrier layers have active '
+          'potentials; specify mass_tensor_e and mass_tensor_h/mass_tensor_q2.'
+      )
     if has_v_e or (not has_v_h and moire_gvectors_e is not None):
       if mt_e is not None and not np.allclose(mt_gen, mt_e):
         raise ValueError('Conflicting mass_tensor and mass_tensor_e.')
@@ -1224,10 +1230,10 @@ def _resolve_local_energy_mass_tensors(
       if mt_h is not None and not np.allclose(mt_gen, mt_h):
         raise ValueError('Conflicting mass_tensor and mass_tensor_h.')
       mt_h = mt_gen
-    elif mt_e is not None:
+    elif mt_e is not None and mt_h is None:
       if not np.allclose(mt_gen, mt_e):
         raise ValueError('Conflicting mass_tensor and mass_tensor_e.')
-    elif mt_h is not None:
+    elif mt_h is not None and mt_e is None:
       if not np.allclose(mt_gen, mt_h):
         raise ValueError('Conflicting mass_tensor and mass_tensor_h.')
     else:
@@ -1286,6 +1292,12 @@ def local_energy(
     fourier_amps_h: Optional[Sequence[float] | geometry.Array] = None,
     fourier_phases_h: Optional[ScalarOrSequence] = None,
     fourier_const_h: float = 0.0,
+    mass_tensor_q2: Optional[geometry.Array] = None,
+    fourier_gvectors_q2: Optional[geometry.Array] = None,
+    fourier_amps_q2: Optional[Sequence[float] | geometry.Array] = None,
+    fourier_phases_q2: Optional[ScalarOrSequence] = None,
+    fourier_const_q2: float = 0.0,
+    same_charge_valleys: bool = False,
 ) -> hamiltonian.LocalEnergy:
   """Creates the local energy function for a 2D electron-hole moire bilayer.
 
@@ -1366,6 +1378,8 @@ def local_energy(
       mass_tensor_h=mass_tensor_h,
       fourier_amps_e=fourier_amps_e,
       fourier_amps_h=fourier_amps_h,
+      mass_tensor_q2=mass_tensor_q2,
+      fourier_amps_q2=fourier_amps_q2,
   )
 
   if lattice is None:
@@ -1432,6 +1446,10 @@ def local_energy(
       fourier_amps_h=fourier_amps_h,
       fourier_phases_h=fourier_phases_h,
       fourier_const_h=fourier_const_h,
+      fourier_gvectors_q2=fourier_gvectors_q2,
+      fourier_amps_q2=fourier_amps_q2,
+      fourier_phases_q2=fourier_phases_q2,
+      fourier_const_q2=fourier_const_q2,
   )
 
   coulomb_pot_fn = moire_ewald.make_bilayer_ewald_potential(
@@ -1444,6 +1462,7 @@ def local_energy(
       alpha=ewald_alpha,
       include_capacitor=include_capacitor,
       allow_charged_capacitor=allow_charged_capacitor,
+      same_charge_valleys=same_charge_valleys,
   )
 
   def _e_l(

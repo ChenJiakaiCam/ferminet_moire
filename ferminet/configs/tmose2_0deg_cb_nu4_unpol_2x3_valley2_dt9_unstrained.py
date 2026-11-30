@@ -15,4 +15,7 @@ def get_config() -> ml_collections.ConfigDict:
       valley_index=2,
       delta_t_mev=9.0,
       unstrained=True,
+      energy_scale=7.35e-5,
+      clip_median=True,
+      kfac_damping=0.003,
   )

@@ -35,7 +35,7 @@ Example CLI overrides:
 """
 # pyright: reportAttributeAccessIssue=false, reportOptionalMemberAccess=false
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 from ferminet import base_config
 from ferminet.moire import geometry
@@ -109,6 +109,37 @@ def _resolve_auto_or_user_mass_tensor_e(
   )
 
 
+def _resolve_auto_or_user_mass_tensor_q2(
+    mcfg: ml_collections.ConfigDict,
+    default_tensor: object,
+) -> object:
+  """Resolves secondary-valley 2x2 mass tensor while honoring overrides."""
+  cur_val = mcfg.get('mass_tensor_q2') if 'mass_tensor_q2' in mcfg else None
+  auto_marker = mcfg.get('_auto_mass_tensor_q2', '__UNINIT__')
+
+  if auto_marker in ('__UNINIT__', '__AUTO_NONE__'):
+    if cur_val is not None:
+      return geometry._as_nested_float_tuple(
+          geometry.validate_mass_tensor_2d(cur_val, name='moire.mass_tensor_q2')
+      )
+    return geometry._as_nested_float_tuple(default_tensor)
+
+  if auto_marker == '__USER__':
+    if cur_val is None:
+      return None
+    return geometry._as_nested_float_tuple(
+        geometry.validate_mass_tensor_2d(cur_val, name='moire.mass_tensor_q2')
+    )
+
+  if cur_val is None:
+    return None
+  if _same_2x2_tensor(cur_val, auto_marker):
+    return geometry._as_nested_float_tuple(default_tensor)
+  return geometry._as_nested_float_tuple(
+      geometry.validate_mass_tensor_2d(cur_val, name='moire.mass_tensor_q2')
+  )
+
+
 def _resolve_supercell_count(
     prim_lattice: np.ndarray,
     sim_lattice: np.ndarray,
@@ -135,8 +166,9 @@ def _resolve_tmose2_nspins(
     mcfg: ml_collections.ConfigDict,
     n_cells: int,
 ) -> Tuple[int, int, int, int]:
-  """Resolves single-layer 4-channel ``nspins = (n_up, n_down, 0, 0)``."""
+  """Resolves 4-channel ``nspins = (n_q1_up, n_q1_down, n_q2_up, n_q2_down)``."""
   spin_polarized = bool(mcfg.get('spin_polarized', False))
+  two_valley = bool(mcfg.get('two_valley', False))
 
   has_explicit_counts = (
       mcfg.get('n_electrons') is not None
@@ -152,9 +184,9 @@ def _resolve_tmose2_nspins(
       raise ValueError(
           f'tmose2_0deg_cb_wigner expects 4-channel nspins, got {nspins}.'
       )
-    if nspins[2] != 0 or nspins[3] != 0:
+    if not two_valley and (nspins[2] != 0 or nspins[3] != 0):
       raise ValueError(
-          f'Single-layer electron config requires n_holes == 0, got {nspins}.'
+          f'Single-valley electron config requires channels (2, 3) == 0, got {nspins}.'
       )
     return nspins  # type: ignore[return-value]
 
@@ -182,6 +214,20 @@ def _resolve_tmose2_nspins(
         f'nu * n_cells must be a positive integer; got nu={nu} on '
         f'n_cells={n_cells} (nu * n_cells = {raw_total}).'
     )
+  q1_cap = mcfg.get('q1_electrons_per_cell', None)
+  if two_valley and q1_cap is not None:
+    raw_q1 = float(q1_cap) * float(n_cells)
+    n_q1 = int(round(raw_q1))
+    if abs(raw_q1 - float(n_q1)) > 1e-6 or n_q1 < 0 or n_q1 > n_total:
+      raise ValueError(
+          f'Invalid q1_electrons_per_cell={q1_cap!r} for n_total={n_total} '
+          f'across n_cells={n_cells}.'
+      )
+    n_q2 = n_total - n_q1
+    q1_up, q1_dn = _split_spin_counts(n_q1, spin_polarized)
+    q2_up, q2_dn = _split_spin_counts(n_q2, spin_polarized)
+    return (q1_up, q1_dn, q2_up, q2_dn)
+
   n_up, n_dn = _split_spin_counts(n_total, spin_polarized)
   return (n_up, n_dn, 0, 0)
 
@@ -283,10 +329,12 @@ def _configure_tmose2_system(
 
   n_cells = _resolve_supercell_count(prim_lattice, sim_lattice)
   nspins = _resolve_tmose2_nspins(mcfg, n_cells=n_cells)
-  n_e, _ = geometry.layer_particle_counts(nspins)
-  if n_e <= 0:
+  n_q1, n_q2 = geometry.layer_particle_counts(nspins)
+  n_tot = n_q1 + n_q2
+  if n_tot <= 0:
     raise ValueError(f'Electron count must be > 0, got nspins={nspins}.')
-  effective_nu = float(n_e) / float(n_cells)
+  two_valley_active = bool(mcfg.get('two_valley', False)) or (n_q2 > 0)
+  effective_nu = float(n_tot) / float(n_cells)
 
   if _has_explicit_particle_counts(mcfg):
     cur_nu = mcfg.get('nu')
@@ -299,19 +347,22 @@ def _configure_tmose2_system(
     ):
       raise ValueError(
           f'Explicit particle count gives filling nu={effective_nu:g} '
-          f'(n_e={n_e} across n_cells={n_cells}), conflicting with explicit '
+          f'(n_tot={n_tot} across n_cells={n_cells}), conflicting with explicit '
           f'moire.nu={cur_nu!r}.'
       )
 
-  if effective_nu > 4.0 + 1e-9 and not bool(
-      mcfg.get('allow_high_filling_single_valley', False)
+  if (
+      not two_valley_active
+      and effective_nu > 4.0 + 1e-9
+      and not bool(mcfg.get('allow_high_filling_single_valley', False))
   ):
     raise ValueError(
         f'Effective filling nu={effective_nu:g} > 4 exceeds single-valley '
         'Kramers capacity in 0-deg tMoSe2 (where STM fillings nu >= 5 populate '
         'additional valleys/minibands). Set '
         'moire.allow_high_filling_single_valley=True only if intentionally '
-        'forcing all electrons into a single two-spin valley pair.'
+        'forcing all electrons into a single two-spin valley pair, or set '
+        'moire.two_valley=True.'
     )
 
   # 2. Construct continuum model using the resolved physical filling effective_nu:
@@ -343,6 +394,7 @@ def _configure_tmose2_system(
       a2_nm=a2_nm,
       grid_n=int(mcfg.get('grid_n', 64)),
       delta_t_mev=float(mcfg.get('delta_t_mev', 0.0)),
+      delta_t_q2_mev=float(mcfg.get('delta_t_q2_mev', 0.0)),
       include_piezo=bool(mcfg.get('include_piezo', True)),
       include_ferroelectric=bool(mcfg.get('include_ferroelectric', True)),
       ez_use_cell_area=ez_use_cell_area,
@@ -360,11 +412,8 @@ def _configure_tmose2_system(
   rel_valley_offset_ha = float(
       v0.mean_energy_hartree - v_ref.mean_energy_hartree
   )
-  fc_e = (
-      rel_valley_offset_ha
-      if bool(mcfg.get('include_relative_valley_offset', True))
-      else 0.0
-  )
+  inc_rel_off = bool(mcfg.get('include_relative_valley_offset', True))
+  fc_e = rel_valley_offset_ha if inc_rel_off else 0.0
 
   use_isotropic_mass = mass_model == 'isotropic'
   default_mt_e = (
@@ -378,13 +427,54 @@ def _configure_tmose2_system(
       if mt_e is not None
       else float(mcfg.get('mass_e', 0.78))
   )
-  eff_mh = float(mcfg.get('mass_h', 0.78))
 
   fg_e = tuple(
       tuple(float(x) for x in row) for row in v0.fourier_gvectors_bohr_inv
   )
   fa_e = tuple(float(x) for x in v0.fourier_amps_hartree)
   fp_e = tuple(float(x) for x in v0.fourier_phases_rad)
+
+  if two_valley_active:
+    valley_idx_q2 = int(mcfg.get('valley_index_q2', 1))
+    if valley_idx_q2 < 0 or valley_idx_q2 >= len(model.valleys):
+      raise ValueError(
+          f'moire.valley_index_q2 must be in [0, {len(model.valleys) - 1}], '
+          f'got {valley_idx_q2}.'
+      )
+    vq2 = model.valleys[valley_idx_q2]
+    q2_extra_ha = (
+        float(mcfg.get('q2_band_offset_mev', 0.0))
+        / tmose2_continuum.HARTREE_TO_MEV
+    )
+    rel_q2_offset_ha = (
+        float(vq2.mean_energy_hartree - v_ref.mean_energy_hartree) + q2_extra_ha
+    )
+    fc_q2 = rel_q2_offset_ha if inc_rel_off else q2_extra_ha
+    default_mt_q2 = (
+        None
+        if use_isotropic_mass
+        else geometry._as_nested_float_tuple(vq2.mass_tensor_m0)
+    )
+    mt_q2 = _resolve_auto_or_user_mass_tensor_q2(mcfg, default_mt_q2)
+    eff_mh = (
+        geometry.effective_scalar_mass(mt_q2, 'mass_tensor_q2')
+        if mt_q2 is not None
+        else float(mcfg.get('mass_h', 0.78))
+    )
+    fg_q2 = tuple(
+        tuple(float(x) for x in row) for row in vq2.fourier_gvectors_bohr_inv
+    )
+    fa_q2 = tuple(float(x) for x in vq2.fourier_amps_hartree)
+    fp_q2 = tuple(float(x) for x in vq2.fourier_phases_rad)
+  else:
+    vq2 = None
+    default_mt_q2 = None
+    fc_q2 = 0.0
+    mt_q2 = None
+    eff_mh = float(mcfg.get('mass_h', 0.78))
+    fg_q2 = None
+    fa_q2 = None
+    fp_q2 = None
 
   interlayer_d = float(mcfg.get('interlayer_distance', 0.0))
   distance_scale = geometry.average_lattice_period(prim_lattice)
@@ -417,8 +507,12 @@ def _configure_tmose2_system(
     mcfg.valley_mean_energy_mev = float(v0.mean_energy_mev)
     mcfg.valley_mean_energy_hartree = float(v0.mean_energy_hartree)
     mcfg.valley_relative_offset_hartree = rel_valley_offset_ha
-    mcfg.total_valley_mean_offset_hartree = float(n_e) * float(
+    mcfg.total_valley_mean_offset_hartree = float(n_q1) * float(
         v0.mean_energy_hartree
+    ) + (
+        float(n_q2) * float(vq2.mean_energy_hartree)
+        if vq2 is not None
+        else 0.0
     )
 
     if mt_e is None:
@@ -435,6 +529,21 @@ def _configure_tmose2_system(
       mcfg._auto_mass_tensor_e = '__USER__'
     mcfg.mass_tensor_e = mt_e
     mcfg.mass_tensor_h = None
+
+    if not two_valley_active:
+      mcfg._auto_mass_tensor_q2 = '__UNINIT__'
+      mcfg.mass_tensor_q2 = None
+    elif mt_q2 is None:
+      mcfg._auto_mass_tensor_q2 = (
+          '__AUTO_NONE__' if default_mt_q2 is None else '__USER__'
+      )
+      mcfg.mass_tensor_q2 = None
+    elif default_mt_q2 is not None and _same_2x2_tensor(mt_q2, default_mt_q2):
+      mcfg._auto_mass_tensor_q2 = mt_q2
+      mcfg.mass_tensor_q2 = mt_q2
+    else:
+      mcfg._auto_mass_tensor_q2 = '__USER__'
+      mcfg.mass_tensor_q2 = mt_q2
     mcfg.mass_tensor = None
 
     if not cfg.system.make_local_energy_fn:
@@ -454,6 +563,12 @@ def _configure_tmose2_system(
         'fourier_phases_h',
         'fourier_const_e',
         'fourier_const_h',
+        'mass_tensor_q2',
+        'fourier_gvectors_q2',
+        'fourier_amps_q2',
+        'fourier_phases_q2',
+        'fourier_const_q2',
+        'same_charge_valleys',
     ):
       le_kwargs.pop(stale_key, None)
 
@@ -487,6 +602,15 @@ def _configure_tmose2_system(
         'fourier_phases_e': fp_e,
         'fourier_const_e': fc_e,
     })
+    if two_valley_active:
+      le_kwargs.update({
+          'mass_tensor_q2': mt_q2,
+          'fourier_gvectors_q2': fg_q2,
+          'fourier_amps_q2': fa_q2,
+          'fourier_phases_q2': fp_q2,
+          'fourier_const_q2': fc_q2,
+          'same_charge_valleys': True,
+      })
     cfg.system.make_local_energy_kwargs = le_kwargs
 
     if not cfg.network.make_feature_layer_fn:
@@ -568,8 +692,12 @@ def get_config() -> ml_collections.ConfigDict:
           '_auto_nu': 3.0,
           'effective_nu': 3.0,
           'allow_high_filling_single_valley': False,
+          'two_valley': False,
+          'q1_electrons_per_cell': None,
           'valley_index': 0,
+          'valley_index_q2': 1,
           'include_relative_valley_offset': True,
+          'q2_band_offset_mev': 0.0,
           'supercell_matrix': ((2, 0), (0, 2)),
           'use_lll_primitive_cell': False,
           'nspins': None,
@@ -584,6 +712,7 @@ def get_config() -> ml_collections.ConfigDict:
           'mass_model': 'hse',          # 'hse', 'pbe', or 'isotropic'
           'deformation_model': 'soc',   # 'soc' (+64.2, -1352.5 meV), 'spinless', or 'none'
           'delta_t_mev': 0.0,           # first-harmonic tunneling split on +-Q_1 (Ferreira idx 1)
+          'delta_t_q2_mev': 0.0,        # first-harmonic tunneling split on +-Q_2 (Ferreira idx 2)
           'include_heterostrain_deformation': True,
           'include_piezo': True,
           'include_ferroelectric': True,
@@ -614,7 +743,9 @@ def get_config() -> ml_collections.ConfigDict:
           'mass_tensor': None,
           'mass_tensor_e': None,
           'mass_tensor_h': None,
+          'mass_tensor_q2': None,
           '_auto_mass_tensor_e': '__UNINIT__',
+          '_auto_mass_tensor_q2': '__UNINIT__',
           '_auto_pair_lattice': '__UNINIT__',
           'interlayer_distance': 0.0,
           'lattice_constant': 355.56,
@@ -655,6 +786,16 @@ def build_preset_config(
     delta_t_mev: float = 9.0,
     unstrained: bool = False,
     spin_polarized: bool = False,
+    eta_pinning: float = 0.0,
+    deformation_model: Optional[str] = None,
+    include_heterostrain_deformation: Optional[bool] = None,
+    two_valley: bool = False,
+    q1_electrons_per_cell: Optional[int] = None,
+    valley_index_q2: int = 1,
+    delta_t_q2_mev: float = 0.0,
+    energy_scale: Optional[float] = None,
+    clip_median: Optional[bool] = None,
+    kfac_damping: Optional[float] = None,
 ) -> ml_collections.ConfigDict:
   """Builds a production 0-deg tMoSe2 preset config (strained or unstrained)."""
   cfg = get_config()
@@ -667,14 +808,27 @@ def build_preset_config(
         tuple(int(x) for x in row) for row in supercell_matrix
     )
     mcfg.spin_polarized = bool(spin_polarized)
+    mcfg.two_valley = bool(two_valley)
+    mcfg.q1_electrons_per_cell = (
+        None if q1_electrons_per_cell is None else int(q1_electrons_per_cell)
+    )
     mcfg.valley_index = int(valley_index)
+    mcfg.valley_index_q2 = int(valley_index_q2)
     mcfg.delta_t_mev = float(delta_t_mev)
+    mcfg.delta_t_q2_mev = float(delta_t_q2_mev)
+    mcfg.eta_pinning = float(eta_pinning)
     if unstrained:
       mcfg.unstrained = True
       mcfg.a1_nm = None
       mcfg.a2_nm = None
-      mcfg.deformation_model = 'none'
-      mcfg.include_heterostrain_deformation = False
+      mcfg.deformation_model = (
+          'none' if deformation_model is None else str(deformation_model)
+      )
+      mcfg.include_heterostrain_deformation = (
+          False
+          if include_heterostrain_deformation is None
+          else bool(include_heterostrain_deformation)
+      )
       mcfg.phi_homo_deg = 0.0
       mcfg.ez_use_cell_area = True
       mcfg.deterministic_valley_order = True
@@ -682,11 +836,26 @@ def build_preset_config(
       mcfg.unstrained = False
       mcfg.a1_nm = tmose2_continuum.STM_A1_NM
       mcfg.a2_nm = tmose2_continuum.STM_A2_NM
-      mcfg.deformation_model = 'soc'
-      mcfg.include_heterostrain_deformation = True
+      eff_def_model = (
+          'soc' if deformation_model is None else str(deformation_model)
+      )
+      mcfg.deformation_model = eff_def_model
+      mcfg.include_heterostrain_deformation = (
+          (eff_def_model != 'none')
+          if include_heterostrain_deformation is None
+          else bool(include_heterostrain_deformation)
+      )
       mcfg.phi_homo_deg = 167.256
       mcfg.ez_use_cell_area = False
       mcfg.deterministic_valley_order = False
+    if energy_scale is not None:
+      with cfg.optim.ignore_type():
+        cfg.optim.energy_scale = float(energy_scale)
+        cfg.optim._auto_energy_scale = None
+    if clip_median is not None:
+      cfg.optim.clip_median = bool(clip_median)
+    if kfac_damping is not None:
+      cfg.optim.kfac.damping = float(kfac_damping)
 
   cfg = _configure_tmose2_system(cfg)
   with cfg.ignore_type():
