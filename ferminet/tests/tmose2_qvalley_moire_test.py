@@ -573,25 +573,30 @@ class TMoSe2QValleyMoireTest(parameterized.TestCase):
     self.assertLess(e_mx, e_xm)
     self.assertLess(e_xm, e_dw3)
 
-    # 3. All 17 JUPITER strained, unstrained, eta=0.28, and two-valley presets resolve cleanly:
+    # 3. All 22 strained, unstrained, _primlat_eta0p28_nokax, and sim-cell eta0p28_nokax presets resolve cleanly:
     expected = (
-        ('tmose2_0deg_cb_nu1_unpol_4x4', (8, 8, 0, 0), False, 0, 0.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2', (8, 8, 0, 0), False, 2, 0.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2', (9, 9, 0, 0), False, 2, 0.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu3_unpol_3x3_valley2_dt9', (14, 13, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9', (12, 12, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_unstrained', (8, 8, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
-        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_unstrained', (9, 9, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
-        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_unstrained', (9, 9, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
-        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9_unstrained', (12, 12, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False),
-        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_eta0p28_nokax', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False),
-        ('tmose2_0deg_cb_nu4_unpol_2x2_q1q2_dt9_eta0p28_nokax', (6, 6, 2, 2), False, 2, 9.0, 2.535306e-6, False, 0.001, True),
-        ('tmose2_0deg_cb_nu5_unpol_2x2_q1q2_dt9_eta0p28_nokax', (6, 6, 4, 4), False, 2, 9.0, 2.535306e-6, False, 0.001, True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4', (8, 8, 0, 0), False, 0, 0.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2', (8, 8, 0, 0), False, 2, 0.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2', (9, 9, 0, 0), False, 2, 0.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu3_unpol_3x3_valley2_dt9', (14, 13, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9', (12, 12, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_unstrained', (8, 8, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False, True),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_unstrained', (9, 9, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False, True),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_unstrained', (9, 9, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False, True),
+        ('tmose2_0deg_cb_nu4_unpol_2x3_valley2_dt9_unstrained', (12, 12, 0, 0), True, 2, 9.0, 7.35e-5, True, 0.003, False, True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_primlat_eta0p28_nokax', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_primlat_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_primlat_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, True),
+        ('tmose2_0deg_cb_nu4_unpol_2x2_q1q2_dt9_primlat_eta0p28_nokax', (6, 6, 2, 2), False, 2, 9.0, 2.535306e-6, False, 0.001, True, True),
+        ('tmose2_0deg_cb_nu5_unpol_2x2_q1q2_dt9_primlat_eta0p28_nokax', (6, 6, 4, 4), False, 2, 9.0, 2.535306e-6, False, 0.001, True, True),
+        ('tmose2_0deg_cb_nu1_unpol_4x4_valley2_dt9_eta0p28_nokax', (8, 8, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, False),
+        ('tmose2_0deg_cb_nu2_unpol_3x3_valley2_dt9_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, False),
+        ('tmose2_0deg_cb_nu3_unpol_2x3_valley2_dt9_eta0p28_nokax', (9, 9, 0, 0), False, 2, 9.0, 2.535306e-6, False, 0.001, False, False),
+        ('tmose2_0deg_cb_nu4_unpol_2x2_q1q2_dt9_eta0p28_nokax', (6, 6, 2, 2), False, 2, 9.0, 2.535306e-6, False, 0.001, True, False),
+        ('tmose2_0deg_cb_nu5_unpol_2x2_q1q2_dt9_eta0p28_nokax', (6, 6, 4, 4), False, 2, 9.0, 2.535306e-6, False, 0.001, True, False),
     )
     for (
         mod_stem,
@@ -603,6 +608,7 @@ class TMoSe2QValleyMoireTest(parameterized.TestCase):
         clip_med_exp,
         damp_exp,
         two_val_exp,
+        prim_ae_exp,
     ) in expected:
       mod = importlib.import_module(f'ferminet.configs.{mod_stem}')
       cfg = base_config.resolve(mod.get_config())
@@ -613,6 +619,15 @@ class TMoSe2QValleyMoireTest(parameterized.TestCase):
       self.assertAlmostEqual(float(cfg.optim.energy_scale), es_exp, delta=5e-11)
       self.assertEqual(bool(cfg.optim.clip_median), clip_med_exp)
       self.assertAlmostEqual(float(cfg.optim.kfac.damping), damp_exp)
+      fl_kw = cfg.network.make_feature_layer_kwargs
+      if prim_ae_exp:
+        self.assertIsNotNone(fl_kw['primitive_lattice'])
+        np.testing.assert_allclose(
+            fl_kw['primitive_lattice'],
+            cfg.system.make_local_energy_kwargs['moire_lattice'],
+        )
+      else:
+        self.assertIsNone(fl_kw['primitive_lattice'])
       le_kw = cfg.system.make_local_energy_kwargs
       self.assertEqual(len(le_kw['fourier_amps_e']), 312)
       if two_val_exp:

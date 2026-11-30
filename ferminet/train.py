@@ -473,6 +473,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         system.pyscf_mol_to_internal_representation(cfg.system.pyscf_mol))
 
   from ferminet.moire import geometry as moire_geometry  # pylint: disable=g-import-not-at-top
+  from ferminet.moire import uhf_pretrain  # pylint: disable=g-import-not-at-top
   cfg = moire_geometry.apply_moire_anisotropic_config(cfg)
   cfg = moire_geometry.apply_moire_unit_cell_config(cfg)
 
@@ -674,6 +675,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       checkpoint.find_last_checkpoint(ckpt_save_path) or
       checkpoint.find_last_checkpoint(ckpt_restore_path))
 
+  moire_uhf = None
   if ckpt_restore_filename:
     (t_init,
      data,
@@ -684,20 +686,37 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
          ckpt_restore_filename, cfg.batch_size)
   else:
     logging.info('No checkpoint found. Training new model.')
+    if (
+        uhf_pretrain.is_uhf_pretrain_method(cfg.pretrain.method)
+        and cfg.pretrain.iterations > 0
+    ):
+      moire_uhf = uhf_pretrain.solve_and_broadcast_moire_uhf(cfg, seed=seed)
     key, subkey = jax.random.split(key)
     # make sure data on each host is initialized differently
     subkey = jax.random.fold_in(subkey, jax.process_index())
     # create electron state (position and spin)
-    pos, spins = init_electrons(
-        subkey,
-        cfg.system.molecule,
-        cfg.system.electrons,
-        batch_size=total_host_batch_size,
-        init_width=cfg.mcmc.init_width,
-        core_electrons=core_electrons,
-        ndim=cfg.system.ndim,
-        lattice=cfg.system.lattice,
-    )
+    if moire_uhf is not None and bool(
+        cfg.pretrain.get('init_walkers_from_uhf', True)
+    ):
+      pos = moire_uhf.sample_initial_positions(
+          subkey,
+          batch_size=total_host_batch_size,
+          burn_in_steps=int(cfg.pretrain.get('init_walker_burn_in', 50)),
+      )
+      spins = _assign_spin_configuration(
+          cfg.system.electrons, batch_size=total_host_batch_size
+      )
+    else:
+      pos, spins = init_electrons(
+          subkey,
+          cfg.system.molecule,
+          cfg.system.electrons,
+          batch_size=total_host_batch_size,
+          init_width=cfg.mcmc.init_width,
+          core_electrons=core_electrons,
+          ndim=cfg.system.ndim,
+          lattice=cfg.system.lattice,
+      )
 
     # If PBC, map electrons back to the simulation cell
     if cfg.system.lattice is not None:
@@ -831,6 +850,34 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         batch_size=device_batch_size,
         scf_fraction=cfg.pretrain.get('scf_fraction', 0.0),
         states=cfg.system.states,
+    )
+  elif (
+      t_init == 0
+      and moire_uhf is not None
+      and cfg.pretrain.iterations > 0
+  ):
+    pretrain_spins = spins[0, 0]  # pyrefly: ignore[unbound-name]
+    batch_orbitals = jax.vmap(
+        network.orbitals, in_axes=(None, 0, 0, 0, 0), out_axes=0
+    )
+    sharded_key, subkeys = kfac_jax.utils.p_split(sharded_key)
+    params, data.positions = uhf_pretrain.pretrain_moire_uhf(
+        params=params,
+        positions=data.positions,
+        spins=pretrain_spins,
+        atoms=data.atoms,
+        charges=data.charges,
+        batch_network=batch_network,
+        batch_orbitals=batch_orbitals,
+        network_options=network.options,
+        sharded_key=subkeys,
+        uhf_scf=moire_uhf,
+        iterations=cfg.pretrain.iterations,
+        batch_size=device_batch_size,
+        lr=float(cfg.pretrain.get('lr', 3.0e-4)),
+        scf_fraction=float(cfg.pretrain.get('scf_fraction', 1.0)),
+        mcmc_steps=int(cfg.pretrain.get('mcmc_steps', 10)),
+        adapt_frequency=int(cfg.mcmc.get('adapt_frequency', 25)),
     )
 
   # Main training
