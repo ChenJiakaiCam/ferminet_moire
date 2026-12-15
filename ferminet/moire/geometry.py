@@ -80,6 +80,40 @@ def layer_particle_counts(nspins: Sequence[int]) -> Tuple[int, int]:
       'Expected nspins to have length 4 (n_e_up, n_e_down, n_h_up, n_h_down) '
       f'or length 2 (n_e, n_h), got {nspins}.'
   )
+
+
+def carrier_block_counts(nspins: Sequence[int]) -> Tuple[int, ...]:
+  """Resolves total particle counts per carrier block (layer or valley).
+
+  Supports:
+    - 2 fermion channels ``(n_0, n_1)`` -> ``(n_0, n_1)`` (spin-polarized
+      per block), or
+    - Even ``2 * K >= 4`` fermion channels
+      ``(n_0_up, n_0_down, ..., n_{K-1}_up, n_{K-1}_down)`` ->
+      ``(n_0_up + n_0_down, ..., n_{K-1}_up + n_{K-1}_down)`` (e.g.
+      4 channels -> 2 blocks, 6 channels -> 3 valley blocks).
+
+  Args:
+    nspins: Sequence of non-negative integer particle counts per channel.
+
+  Returns:
+    Tuple of total carrier counts per block.
+
+  Raises:
+    ValueError: If ``len(nspins)`` is not 2 or an even integer ``>= 4``, or
+      if any entry is invalid or negative.
+  """
+  counts = [validate_nonnegative_int(n, 'nspins entry') for n in nspins]
+  if len(counts) == 2:
+    return (counts[0], counts[1])
+  if len(counts) >= 4 and len(counts) % 2 == 0:
+    return tuple(
+        counts[2 * i] + counts[2 * i + 1] for i in range(len(counts) // 2)
+    )
+  raise ValueError(
+      'Expected nspins to have length 2 or an even length >= 4 '
+      f'(e.g. 4 channels for 2 blocks or 6 channels for 3 blocks), got {nspins}.'
+  )
   
   
 
@@ -477,6 +511,10 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
       validate_fourier_gvectors_commensurate(
           le_kwargs['fourier_gvectors_q2'], sim_lattice
       )
+    if is_aniso and le_kwargs.get('fourier_gvectors_q3') is not None:
+      validate_fourier_gvectors_commensurate(
+          le_kwargs['fourier_gvectors_q3'], sim_lattice
+      )
 
     with _mutable_cfg(cfg):
       cfg.system.lattice = sim_lattice
@@ -836,15 +874,18 @@ def _resolve_scalar_layer_masses(
     anisotropic: bool,
     mass_tensor_e: Optional[Array],
     mass_tensor_h: Optional[Array],
+    mass_tensor_q3: Optional[Array] = None,
 ) -> Tuple[float, float]:
   """Resolves scalar effective masses ``(m_e, m_h)`` for energy scaling."""
+  if not anisotropic and mass_tensor_q3 is not None:
+    raise ValueError('mass_tensor_q3 requires anisotropic=True.')
   validate_fn = (
       effective_scalar_mass if anisotropic else _validate_positive_float
   )
   if masses is not None:
     if isinstance(masses, (str, bytes)) or not hasattr(masses, '__len__'):
       raise ValueError(
-          f'masses must be a sequence of length 2 or 4, got {masses!r}.'
+          f'masses must be a sequence of length 2, 3, 4, or 6, got {masses!r}.'
       )
     masses_list = list(masses)
     if len(masses_list) == 2:
@@ -858,6 +899,19 @@ def _resolve_scalar_layer_masses(
           if (mass_tensor_h is not None and masses_list[1] is None)
           else validate_fn(masses_list[1], 'masses[1]')
       )
+    elif len(masses_list) == 3:
+      m_e = (
+          1.0
+          if (mass_tensor_e is not None and masses_list[0] is None)
+          else validate_fn(masses_list[0], 'masses[0]')
+      )
+      m_h = (
+          1.0
+          if (mass_tensor_h is not None and masses_list[1] is None)
+          else validate_fn(masses_list[1], 'masses[1]')
+      )
+      if not (mass_tensor_q3 is not None and masses_list[2] is None):
+        validate_fn(masses_list[2], 'masses[2]')
     elif len(masses_list) == 4:
       if mass_tensor_e is None:
         m_e_up = validate_fn(masses_list[0], 'masses[0]')
@@ -881,8 +935,41 @@ def _resolve_scalar_layer_masses(
         m_h = m_h_up
       else:
         m_h = 1.0
+    elif len(masses_list) == 6:
+      if mass_tensor_e is None:
+        m_e_up = validate_fn(masses_list[0], 'masses[0]')
+        m_e_down = validate_fn(masses_list[1], 'masses[1]')
+        if not np.isclose(m_e_up, m_e_down, rtol=1e-12, atol=0.0):
+          raise ValueError(
+              '6-channel masses must have equal intra-valley spin masses '
+              f'masses[0]==masses[1], got {masses_list}.'
+          )
+        m_e = m_e_up
+      else:
+        m_e = 1.0
+      if mass_tensor_h is None:
+        m_h_up = validate_fn(masses_list[2], 'masses[2]')
+        m_h_down = validate_fn(masses_list[3], 'masses[3]')
+        if not np.isclose(m_h_up, m_h_down, rtol=1e-12, atol=0.0):
+          raise ValueError(
+              '6-channel masses must have equal intra-valley spin masses '
+              f'masses[2]==masses[3], got {masses_list}.'
+          )
+        m_h = m_h_up
+      else:
+        m_h = 1.0
+      if mass_tensor_q3 is None:
+        m_q3_up = validate_fn(masses_list[4], 'masses[4]')
+        m_q3_down = validate_fn(masses_list[5], 'masses[5]')
+        if not np.isclose(m_q3_up, m_q3_down, rtol=1e-12, atol=0.0):
+          raise ValueError(
+              '6-channel masses must have equal intra-valley spin masses '
+              f'masses[4]==masses[5], got {masses_list}.'
+          )
     else:
-      raise ValueError(f'masses must have length 2 or 4, got {masses_list}.')
+      raise ValueError(
+          f'masses must have length 2, 3, 4, or 6, got {masses_list}.'
+      )
   else:
     if (mass_e is None and mass_tensor_e is None) or (
         mass_h is None and mass_tensor_h is None
@@ -902,6 +989,8 @@ def _resolve_scalar_layer_masses(
     m_e = effective_scalar_mass(mass_tensor_e, 'mass_tensor_e')
   if mass_tensor_h is not None:
     m_h = effective_scalar_mass(mass_tensor_h, 'mass_tensor_h')
+  if mass_tensor_q3 is not None:
+    validate_mass_tensor_2d(mass_tensor_q3, name='mass_tensor_q3')
   return m_e, m_h
 
 
@@ -914,6 +1003,7 @@ def moire_energy_scale(
     anisotropic: bool = False,
     mass_tensor_e: Optional[Array] = None,
     mass_tensor_h: Optional[Array] = None,
+    mass_tensor_q3: Optional[Array] = None,
 ) -> float:
   r"""Returns the characteristic moire kinetic energy scale in Hartree.
 
@@ -938,23 +1028,28 @@ def moire_energy_scale(
       when ``primitive_lattice`` is ``None``).
     primitive_lattice: Optional ``(2, 2)`` primitive moire lattice matrix.
     masses: Optional sequence of effective masses overriding
-      ``(mass_e, mass_h)``. Supports either 2-layer ``(mass_e, mass_h)`` or
-      4-channel ``(mass_e_up, mass_e_down, mass_h_up, mass_h_down)``.
+      ``(mass_e, mass_h)``. Supports 2-layer ``(mass_e, mass_h)``, 3-valley
+      ``(mass_e, mass_h, mass_q3)``, 4-channel, or 6-channel sequences.
     anisotropic: If ``True``, uses ``0.5 * (||a_1|| + ||a_2||)`` for ``a_M`` and
       supports 2x2 SPD mass tensors via ``0.5 * Tr(M)``.
     mass_tensor_e: Optional ``(2, 2)`` electron mass tensor (requires
       ``anisotropic=True``).
     mass_tensor_h: Optional ``(2, 2)`` hole mass tensor (requires
       ``anisotropic=True``).
+    mass_tensor_q3: Optional ``(2, 2)`` third-valley mass tensor (requires
+      ``anisotropic=True``; validated but does not alter ``E_M``).
 
   Returns:
     Positive float giving ``1 / (2 * (mass_e + mass_h) * a_M^2)`` in Hartree.
   """
   if not anisotropic and (
-      mass_tensor_e is not None or mass_tensor_h is not None
+      mass_tensor_e is not None
+      or mass_tensor_h is not None
+      or mass_tensor_q3 is not None
   ):
     raise ValueError(
-        'mass_tensor_e and mass_tensor_h require anisotropic=True.'
+        'mass_tensor_e, mass_tensor_h, and mass_tensor_q3 require '
+        'anisotropic=True.'
     )
 
   m_e, m_h = _resolve_scalar_layer_masses(
@@ -964,6 +1059,7 @@ def moire_energy_scale(
       anisotropic=bool(anisotropic),
       mass_tensor_e=mass_tensor_e,
       mass_tensor_h=mass_tensor_h,
+      mass_tensor_q3=mass_tensor_q3,
   )
 
   if primitive_lattice is not None:
@@ -1062,13 +1158,16 @@ def _validate_no_anisotropic_fields_when_disabled(cfg: Any) -> None:
       'fourier_gvectors_e',
       'fourier_gvectors_h',
       'fourier_gvectors_q2',
+      'fourier_gvectors_q3',
       'fourier_amps_e',
       'fourier_amps_h',
       'fourier_amps_q2',
+      'fourier_amps_q3',
       'mass_tensor',
       'mass_tensor_e',
       'mass_tensor_h',
       'mass_tensor_q2',
+      'mass_tensor_q3',
   )
   for name in aniso_fields:
     if _lookup_aniso_field(name, mcfg, sys_cfg, le_kwargs) is not None:
@@ -1076,7 +1175,7 @@ def _validate_no_anisotropic_fields_when_disabled(cfg: Any) -> None:
           f'{name} is set, but anisotropic=False. Set anisotropic=True to use '
           'anisotropic moire reciprocal vectors, Fourier modes, or mass tensors.'
       )
-  for m_key in ('mass_e', 'mass_h'):
+  for m_key in ('mass_e', 'mass_h', 'mass_q3'):
     if mcfg is not None and m_key in mcfg and mcfg.get(m_key) is not None:
       if np.asarray(mcfg.get(m_key)).ndim > 0:
         raise ValueError(
@@ -1326,7 +1425,7 @@ def prepare_moire_anisotropic_config(cfg: Any) -> Any:
     stashed['pair_lattice_was_auto'] = True
 
   with _mutable_cfg(cfg):
-    for layer in ('e', 'h'):
+    for layer in ('e', 'h', 'q3'):
       m_key = f'mass_{layer}'
       mt_key = f'mass_tensor_{layer}'
       if mcfg.get(m_key) is not None and np.asarray(mcfg.get(m_key)).ndim > 0:
@@ -1363,6 +1462,47 @@ def prepare_moire_anisotropic_config(cfg: Any) -> Any:
   return cfg
 
 
+def _extract_aniso_mass_tensor_q3(
+    mcfg: Any,
+    sys_cfg: Any,
+    le_kwargs: dict[str, Any],
+) -> Optional[np.ndarray]:
+  """Extracts and validates optional Q3 2x2 SPD mass tensor."""
+  has_direct_q3 = (
+      (
+          mcfg is not None
+          and (
+              (
+                  'mass_tensor_q3' in mcfg
+                  and mcfg.get('mass_tensor_q3') is not None
+              )
+              or (
+                  mcfg.get('mass_q3') is not None
+                  and np.asarray(mcfg.get('mass_q3')).ndim > 0
+              )
+          )
+      )
+      or (
+          sys_cfg is not None
+          and 'mass_tensor_q3' in sys_cfg
+          and sys_cfg.get('mass_tensor_q3') is not None
+      )
+  )
+  eff_le = {} if has_direct_q3 else le_kwargs
+  raw_q3 = _lookup_aniso_field('mass_tensor_q3', mcfg, sys_cfg, eff_le)
+  if (
+      mcfg is not None
+      and mcfg.get('mass_q3') is not None
+      and np.asarray(mcfg.get('mass_q3')).ndim > 0
+  ):
+    if raw_q3 is not None and not np.allclose(raw_q3, mcfg.get('mass_q3')):
+      raise ValueError('Conflicting moire.mass_q3 and mass_tensor_q3.')
+    raw_q3 = mcfg.get('mass_q3')
+  if raw_q3 is None:
+    return None
+  return validate_mass_tensor_2d(raw_q3, name='mass_tensor_q3')
+
+
 def _extract_aniso_mass_tensors(
     mcfg: Any,
     sys_cfg: Any,
@@ -1370,6 +1510,7 @@ def _extract_aniso_mass_tensors(
     has_v_e: bool,
     has_v_h: bool,
     fallback_layer: Optional[str],
+    has_v_q3: bool = False,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
   """Extracts and validates carrier 2x2 mass tensors."""
   mt_keys = ('mass_tensor', 'mass_tensor_e', 'mass_tensor_h', 'mass_tensor_q2')
@@ -1431,6 +1572,12 @@ def _extract_aniso_mass_tensors(
     if mt_h is not None and not np.allclose(mt_h, mt_q2):
       raise ValueError('Conflicting mass_tensor_h and mass_tensor_q2.')
     mt_h = mt_q2
+  if mt_gen is not None and has_v_q3:
+    raise ValueError(
+        'Ambiguous generic mass_tensor when Q3 valley potential is active; '
+        'specify mass_tensor_e, mass_tensor_h/mass_tensor_q2, and '
+        'mass_tensor_q3 explicitly.'
+    )
   return _route_single_layer_quantity(
       mt_gen,
       mt_e,
@@ -1527,6 +1674,9 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
   fg_q2, fa_q2, fp_q2 = _resolve_fourier_layer_from_config(
       'q2', mcfg, sys_cfg, le_kwargs
   )
+  fg_q3, fa_q3, fp_q3 = _resolve_fourier_layer_from_config(
+      'q3', mcfg, sys_cfg, le_kwargs
+  )
   if fg_h_only is not None and fg_q2 is not None:
     raise ValueError(
         'Specify either fourier_*_h or fourier_*_q2 for the second carrier '
@@ -1535,13 +1685,27 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
   fc_e = _resolve_fourier_const_from_config('e', mcfg, sys_cfg, le_kwargs)
   fc_h_only = _resolve_fourier_const_from_config('h', mcfg, sys_cfg, le_kwargs)
   fc_q2 = _resolve_fourier_const_from_config('q2', mcfg, sys_cfg, le_kwargs)
+  fc_q3 = _resolve_fourier_const_from_config('q3', mcfg, sys_cfg, le_kwargs)
   if fc_h_only != 0.0 and fc_q2 != 0.0:
     raise ValueError('Specify either fourier_const_h or fourier_const_q2, not both.')
+  mass_tensor_q3 = _extract_aniso_mass_tensor_q3(mcfg, sys_cfg, le_kwargs)
+  raw_electrons = sys_cfg.get('electrons')
+  has_six_channel_electrons = (
+      raw_electrons is not None and len(tuple(raw_electrons)) == 6
+  )
+  use_q3_keys = (
+      fg_q3 is not None
+      or mass_tensor_q3 is not None
+      or fc_q3 != 0.0
+      or bool(mcfg is not None and mcfg.get('three_valley', False))
+      or has_six_channel_electrons
+  )
   use_q2_keys = (
       fg_q2 is not None
       or _lookup_aniso_field('mass_tensor_q2', mcfg, sys_cfg, le_kwargs) is not None
       or bool(le_kwargs.get('same_charge_valleys', False))
       or bool(mcfg is not None and mcfg.get('two_valley', False))
+      or (use_q3_keys and fg_h_only is None)
   )
   fg_h = fg_q2 if fg_q2 is not None else fg_h_only
   fa_h = fa_q2 if fg_q2 is not None else fa_h_only
@@ -1552,6 +1716,9 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
   )
   has_fourier_h = bool(
       fa_h is not None and np.any(np.asarray(fa_h, dtype=np.float64) != 0.0)
+  )
+  has_fourier_q3 = bool(
+      fa_q3 is not None and np.any(np.asarray(fa_q3, dtype=np.float64) != 0.0)
   )
 
   has_v1_e = bool(np.any(np.asarray(v_e, dtype=np.float64) != 0.0))
@@ -1587,6 +1754,7 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
       has_v_e=has_v_e,
       has_v_h=has_v_h,
       fallback_layer=mt_fallback,
+      has_v_q3=has_fourier_q3 or (fc_q3 != 0.0),
   )
 
   if mcfg is not None:
@@ -1612,7 +1780,7 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
           mcfg.primitive_lattice, name='moire.primitive_lattice'
       )
     elif (
-        (fg_e is not None or fg_h is not None)
+        (fg_e is not None or fg_h is not None or fg_q3 is not None)
         and le_kwargs.get('moire_lattice') is not None
     ):
       prim_lattice = validate_lattice_2d(
@@ -1683,6 +1851,8 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
     validate_fourier_gvectors_commensurate(fg_e, sim_lattice)
   if has_fourier_h and fg_h is not None:
     validate_fourier_gvectors_commensurate(fg_h, sim_lattice)
+  if has_fourier_q3 and fg_q3 is not None:
+    validate_fourier_gvectors_commensurate(fg_q3, sim_lattice)
 
   raw_masses = (
       mcfg.get('masses')
@@ -1697,6 +1867,7 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
         anisotropic=True,
         mass_tensor_e=mass_tensor_e,
         mass_tensor_h=mass_tensor_h,
+        mass_tensor_q3=mass_tensor_q3,
     )
   else:
     raw_me = (
@@ -1716,7 +1887,29 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
         anisotropic=True,
         mass_tensor_e=mass_tensor_e,
         mass_tensor_h=mass_tensor_h,
+        mass_tensor_q3=mass_tensor_q3,
     )
+  eff_mass_q3: Optional[float] = None
+  if use_q3_keys:
+    if mass_tensor_q3 is not None:
+      eff_mass_q3 = effective_scalar_mass(mass_tensor_q3, 'mass_tensor_q3')
+    else:
+      raw_mq3 = None
+      if raw_masses is not None:
+        raw_masses_list = list(raw_masses)
+        if len(raw_masses_list) == 3:
+          raw_mq3 = raw_masses_list[2]
+        elif len(raw_masses_list) == 6:
+          raw_mq3 = raw_masses_list[4]
+      if raw_mq3 is None and mcfg is not None and mcfg.get('mass_q3') is not None:
+        raw_mq3 = mcfg.get('mass_q3')
+      if raw_mq3 is None:
+        raw_mq3 = le_kwargs.get('mass_q3')
+      eff_mass_q3 = (
+          effective_scalar_mass(raw_mq3, 'mass_q3')
+          if raw_mq3 is not None
+          else eff_mass_e
+      )
   dist_scale = average_lattice_period(prim_lattice)
   prev_moire_lat = le_kwargs.get('moire_lattice')
 
@@ -1816,6 +2009,42 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
           'fourier_amps_q2',
           'fourier_phases_q2',
           'fourier_const_q2',
+      ):
+        le_kwargs.pop(k, None)
+    if use_q3_keys:
+      assert eff_mass_q3 is not None
+      le_kwargs['masses'] = (eff_mass_e, eff_mass_h, eff_mass_q3)
+      le_kwargs['mass_q3'] = eff_mass_q3
+      le_kwargs['mass_tensor_q3'] = _as_nested_float_tuple(mass_tensor_q3)
+      if mcfg is not None and mcfg.get('offset_q3') is not None:
+        le_kwargs['offset_q3'] = tuple(float(x) for x in mcfg.get('offset_q3'))
+      if fg_q3 is not None:
+        le_kwargs.update({
+            'fourier_gvectors_q3': _as_nested_float_tuple(fg_q3),
+            'fourier_amps_q3': fa_q3,
+            'fourier_phases_q3': fp_q3,
+            'fourier_const_q3': fc_q3,
+        })
+      else:
+        for k in (
+            'fourier_gvectors_q3',
+            'fourier_amps_q3',
+            'fourier_phases_q3',
+        ):
+          le_kwargs.pop(k, None)
+        if fc_q3 != 0.0:
+          le_kwargs['fourier_const_q3'] = fc_q3
+        else:
+          le_kwargs.pop('fourier_const_q3', None)
+    else:
+      for k in (
+          'mass_q3',
+          'mass_tensor_q3',
+          'offset_q3',
+          'fourier_gvectors_q3',
+          'fourier_amps_q3',
+          'fourier_phases_q3',
+          'fourier_const_q3',
       ):
         le_kwargs.pop(k, None)
     le_kwargs.pop('moire_gvectors', None)
@@ -1961,6 +2190,10 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
   fg_q2, fa_q2, _ = _resolve_fourier_layer_from_config(
       'q2', mcfg, sys_cfg, le_kwargs
   )
+  fg_q3, fa_q3, _ = _resolve_fourier_layer_from_config(
+      'q3', mcfg, sys_cfg, le_kwargs
+  )
+  fc_q3 = _resolve_fourier_const_from_config('q3', mcfg, sys_cfg, le_kwargs)
   if fg_h is None and fg_q2 is not None:
     fg_h, fa_h = fg_q2, fa_q2
   has_v_e = bool(np.any(np.asarray(raw_v_e, dtype=np.float64) != 0.0)) or bool(
@@ -1968,6 +2201,9 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
   )
   has_v_h = bool(np.any(np.asarray(raw_v_h, dtype=np.float64) != 0.0)) or bool(
       fa_h is not None and np.any(np.asarray(fa_h, dtype=np.float64) != 0.0)
+  )
+  has_fourier_q3 = bool(
+      fa_q3 is not None and np.any(np.asarray(fa_q3, dtype=np.float64) != 0.0)
   )
   g_gen, g_e_in, g_h_in = _resolve_gvecs_with_units(mcfg, sys_cfg, le_kwargs)
   active_g = (
@@ -1978,6 +2214,7 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
       if (has_v_e or g_e_in is not None or fg_e is not None)
       else ('h' if (has_v_h or g_h_in is not None or fg_h is not None) else None)
   )
+  mt_q3 = _extract_aniso_mass_tensor_q3(mcfg, sys_cfg, le_kwargs)
   mt_e, mt_h = _extract_aniso_mass_tensors(
       mcfg=mcfg,
       sys_cfg=sys_cfg,
@@ -1985,6 +2222,7 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
       has_v_e=has_v_e,
       has_v_h=has_v_h,
       fallback_layer=mt_fallback,
+      has_v_q3=has_fourier_q3 or (fc_q3 != 0.0),
   )
 
   prim_lat = None
@@ -2015,6 +2253,7 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
       anisotropic=True,
       mass_tensor_e=mt_e,
       mass_tensor_h=mt_h,
+      mass_tensor_q3=mt_q3,
   )
 
 

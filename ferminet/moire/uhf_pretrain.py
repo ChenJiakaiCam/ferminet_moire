@@ -80,13 +80,14 @@ def _active_channel_specs(nspins: Sequence[int]) -> List[Tuple[int, int, int]]:
 
 
 def _channel_block_ids(nspins: Sequence[int], is_moire: bool) -> Tuple[int, ...]:
-  """Maps each entry of ``nspins`` to carrier block ``0`` (e/Q1) or ``1`` (h/Q2)."""
-  if len(nspins) == 4:
-    return (0, 0, 1, 1)
+  """Maps each entry of ``nspins`` to its carrier block index ``0, 1, 2, ...``."""
   if len(nspins) == 2:
     return (0, 1) if is_moire else (0, 0)
+  if len(nspins) >= 4 and len(nspins) % 2 == 0:
+    return tuple(i // 2 for i in range(len(nspins)))
   raise ValueError(
-      f'2D UHF pretraining expects 2 or 4 spin channels, got {nspins}.'
+      f'2D UHF pretraining expects 2 or an even >= 4 number of spin channels, '
+      f'got {nspins}.'
   )
 
 
@@ -594,11 +595,19 @@ def _resolve_block_inverse_masses(
     le_kwargs: dict[str, Any],
     mass_e: float,
     mass_h: float,
-) -> Tuple[np.ndarray, np.ndarray]:
+    mass_q3: Optional[float] = None,
+    n_blocks: int = 2,
+) -> Tuple[np.ndarray, ...]:
+  if n_blocks not in (2, 3):
+    raise ValueError(
+        f'2D UHF pretraining supports 2 or 3 carrier blocks, got {n_blocks}.'
+    )
+  eff_mq3 = float(mass_e if mass_q3 is None else mass_q3)
+
   if hasattr(moire_hamiltonian, '_resolve_local_energy_mass_tensors') and hasattr(
       moire_hamiltonian, '_inverse_and_inv_sqrt_mass_2d'
   ):
-    mt_e, mt_h = moire_hamiltonian._resolve_local_energy_mass_tensors(
+    resolve_kw = dict(
         anisotropic=anisotropic,
         v_e=le_kwargs.get('v_e', 0.0),
         v_h=le_kwargs.get('v_h', 0.0),
@@ -612,19 +621,54 @@ def _resolve_block_inverse_masses(
         mass_tensor_q2=le_kwargs.get('mass_tensor_q2'),
         fourier_amps_q2=le_kwargs.get('fourier_amps_q2'),
     )
+    has_q3_validator = hasattr(moire_hamiltonian, '_validate_q3_mass_tensor')
+    if has_q3_validator:
+      resolve_kw['mass_tensor_q3'] = le_kwargs.get('mass_tensor_q3')
+      resolve_kw['fourier_amps_q3'] = le_kwargs.get('fourier_amps_q3')
+      resolve_kw['fourier_const_q3'] = float(
+          le_kwargs.get('fourier_const_q3', 0.0)
+      )
+    mt_e, mt_h = moire_hamiltonian._resolve_local_energy_mass_tensors(
+        **resolve_kw
+    )
     w_e, _ = moire_hamiltonian._inverse_and_inv_sqrt_mass_2d(
         mt_e, mass_e, 'mass_tensor_e'
     )
     w_h, _ = moire_hamiltonian._inverse_and_inv_sqrt_mass_2d(
         mt_h, mass_h, 'mass_tensor_h'
     )
-    return w_e, w_h
+    if n_blocks == 2:
+      if le_kwargs.get('mass_tensor_q3') is not None:
+        raise ValueError(
+            'mass_tensor_q3 requires a 3-valley (6-channel) nspins tuple.'
+        )
+      return w_e, w_h
+    if has_q3_validator:
+      mt_q3 = moire_hamiltonian._validate_q3_mass_tensor(
+          anisotropic, le_kwargs.get('mass_tensor_q3')
+      )
+    else:
+      mt_q3_raw = le_kwargs.get('mass_tensor_q3')
+      if not anisotropic and mt_q3_raw is not None:
+        raise ValueError('mass_tensor_q3 requires anisotropic=True.')
+      mt_q3 = (
+          _validate_mass_tensor_2d(mt_q3_raw, name='mass_tensor_q3')
+          if mt_q3_raw is not None
+          else None
+      )
+    w_q3, _ = moire_hamiltonian._inverse_and_inv_sqrt_mass_2d(
+        mt_q3, eff_mq3, 'mass_tensor_q3'
+    )
+    return w_e, w_h, w_q3
 
   if not anisotropic:
-    return (
-        (1.0 / float(mass_e)) * np.eye(2, dtype=np.float64),
-        (1.0 / float(mass_h)) * np.eye(2, dtype=np.float64),
-    )
+    if le_kwargs.get('mass_tensor_q3') is not None:
+      raise ValueError('mass_tensor_q3 requires anisotropic=True.')
+    w_e = (1.0 / float(mass_e)) * np.eye(2, dtype=np.float64)
+    w_h = (1.0 / float(mass_h)) * np.eye(2, dtype=np.float64)
+    if n_blocks == 2:
+      return w_e, w_h
+    return w_e, w_h, (1.0 / eff_mq3) * np.eye(2, dtype=np.float64)
 
   mt_e_raw = le_kwargs.get('mass_tensor_e')
   mt_h_raw = le_kwargs.get('mass_tensor_q2')
@@ -642,10 +686,16 @@ def _resolve_block_inverse_masses(
       return 0.5 * (inv_m + inv_m.T)
     return (1.0 / float(m_scal)) * np.eye(2, dtype=np.float64)
 
-  return (
-      _inv_2d(mt_e_raw, mass_e, 'mass_tensor_e'),
-      _inv_2d(mt_h_raw, mass_h, 'mass_tensor_h'),
-  )
+  w_e = _inv_2d(mt_e_raw, mass_e, 'mass_tensor_e')
+  w_h = _inv_2d(mt_h_raw, mass_h, 'mass_tensor_h')
+  if n_blocks == 2:
+    if le_kwargs.get('mass_tensor_q3') is not None:
+      raise ValueError(
+          'mass_tensor_q3 requires a 3-valley (6-channel) nspins tuple.'
+      )
+    return w_e, w_h
+  w_q3 = _inv_2d(le_kwargs.get('mass_tensor_q3'), eff_mq3, 'mass_tensor_q3')
+  return w_e, w_h, w_q3
 
 
 def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
@@ -678,15 +728,18 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
       or 'moire_lattice' in le_kwargs
   )
 
+  block_ids = _channel_block_ids(nspins, is_moire)
+  n_blocks = max(2, max(block_ids) + 1)
+
   if not is_moire:
     return {
         'is_moire': False,
         'sim_lat': sim_lat,
         'prim_lat': sim_lat,
         'nspins': nspins,
-        'w_inv_mass': (
-            np.eye(2, dtype=np.float64),
-            np.eye(2, dtype=np.float64),
+        'n_blocks': n_blocks,
+        'w_inv_mass': tuple(
+            np.eye(2, dtype=np.float64) for _ in range(n_blocks)
         ),
         'dielectric_constant': 1.0,
         'interlayer_distance': 0.0,
@@ -698,6 +751,16 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
         'ewald_alpha': le_kwargs.get('ewald_alpha', None),
         'le_kwargs': le_kwargs,
     }
+
+  interlayer_distance = float(le_kwargs.get('interlayer_distance', 0.0))
+  same_charge_valleys = bool(le_kwargs.get('same_charge_valleys', False))
+  if n_blocks > 2 and (not same_charge_valleys or interlayer_distance != 0.0):
+    raise ValueError(
+        f'{n_blocks}-valley 2D UHF pretraining requires coplanar same-charge '
+        'valleys (same_charge_valleys=True and interlayer_distance == 0.0), '
+        f'got same_charge_valleys={same_charge_valleys}, '
+        f'interlayer_distance={interlayer_distance}.'
+    )
 
   anisotropic = bool(
       le_kwargs.get(
@@ -717,18 +780,58 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
           'mass_h', mcfg.get('mass_h', 1.0) if mcfg is not None else 1.0
       )
   )
+  mass_q3_raw = le_kwargs.get('mass_q3')
+  if mass_q3_raw is None and mcfg is not None:
+    mass_q3_raw = mcfg.get('mass_q3')
+  mass_q3 = None if mass_q3_raw is None else float(mass_q3_raw)
   if masses_raw is not None:
     m_seq = [float(x) for x in masses_raw]
-    if len(m_seq) == 2:
-      mass_e, mass_h = m_seq[0], m_seq[1]
-    elif len(m_seq) == 4:
-      mass_e, mass_h = m_seq[0], m_seq[2]
+    if n_blocks == 2:
+      if len(m_seq) == 2:
+        mass_e, mass_h = m_seq[0], m_seq[1]
+      elif len(m_seq) == 4 and len(nspins) == 4:
+        mass_e, mass_h = m_seq[0], m_seq[2]
+      else:
+        raise ValueError(
+            f'Length of nspins ({nspins}) must match masses ({m_seq}) or be '
+            '4 channels with 2 layer masses (mass_e, mass_h).'
+        )
+    elif n_blocks == 3:
+      if len(m_seq) == 3:
+        mass_e, mass_h, mass_q3 = m_seq[0], m_seq[1], m_seq[2]
+      elif len(m_seq) == 6:
+        # UHF uses one dispersion per valley pair; reject unequal partner
+        # scalar masses when no 2x2 mass tensor overrides that pair.
+        for i, keys in enumerate((
+            ('mass_tensor_e',),
+            ('mass_tensor_h', 'mass_tensor_q2'),
+            ('mass_tensor_q3',),
+        )):
+          if any(le_kwargs.get(key) is not None for key in keys):
+            continue
+          if not np.isclose(
+              m_seq[2 * i], m_seq[2 * i + 1], rtol=1e-12, atol=0.0
+          ):
+            raise ValueError(
+                'UHF requires equal scalar masses within each valley pair, '
+                f'got {m_seq} for nspins={nspins}.'
+            )
+        mass_e, mass_h, mass_q3 = m_seq[0], m_seq[2], m_seq[4]
+      else:
+        raise ValueError(
+            f'For 6-channel nspins ({nspins}), masses must have length 3 '
+            f'(mass_e, mass_h, mass_q3) or 6, got {m_seq}.'
+        )
+  if mass_q3 is None:
+    mass_q3 = float(mass_e)
 
-  w_e, w_h = _resolve_block_inverse_masses(
+  w_blocks = _resolve_block_inverse_masses(
       anisotropic=anisotropic,
       le_kwargs=le_kwargs,
       mass_e=mass_e,
       mass_h=mass_h,
+      mass_q3=mass_q3,
+      n_blocks=n_blocks,
   )
 
   prim_raw = le_kwargs.get(
@@ -746,10 +849,11 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
       'sim_lat': sim_lat,
       'prim_lat': prim_lat,
       'nspins': nspins,
-      'w_inv_mass': (w_e, w_h),
+      'n_blocks': n_blocks,
+      'w_inv_mass': w_blocks,
       'dielectric_constant': float(le_kwargs.get('dielectric_constant', 1.0)),
-      'interlayer_distance': float(le_kwargs.get('interlayer_distance', 0.0)),
-      'same_charge_valleys': bool(le_kwargs.get('same_charge_valleys', False)),
+      'interlayer_distance': interlayer_distance,
+      'same_charge_valleys': same_charge_valleys,
       'include_capacitor': bool(le_kwargs.get('include_capacitor', True)),
       'allow_charged_capacitor': bool(
           le_kwargs.get('allow_charged_capacitor', False)
@@ -774,6 +878,7 @@ def _max_active_moire_windings(spec: dict[str, Any]) -> Tuple[int, int]:
       ('fourier_gvectors_e', 'fourier_amps_e'),
       ('fourier_gvectors_h', 'fourier_amps_h'),
       ('fourier_gvectors_q2', 'fourier_amps_q2'),
+      ('fourier_gvectors_q3', 'fourier_amps_q3'),
   ):
     raw_g = le_kw.get(gk)
     raw_a = le_kw.get(ak)
@@ -873,12 +978,14 @@ def _normalize_or_select_grid_shape(
 def _evaluate_block_moire_potentials_on_grid(
     spec: dict[str, Any],
     r_grid: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-  """Evaluates exact block-0 and block-1 external potentials on ``r_grid``."""
+) -> Tuple[np.ndarray, ...]:
+  """Evaluates exact carrier-block external potentials on ``r_grid``."""
   n1, n2 = r_grid.shape[:2]
+  n_blocks = int(spec.get('n_blocks', len(spec['w_inv_mass'])))
   if not spec['is_moire']:
-    zeros = np.zeros((n1, n2), dtype=np.float64)
-    return zeros, zeros.copy()
+    return tuple(
+        np.zeros((n1, n2), dtype=np.float64) for _ in range(n_blocks)
+    )
 
   le_kw = spec['le_kwargs']
   if hasattr(moire_hamiltonian, 'fourier_single_species_moire_potential'):
@@ -911,17 +1018,49 @@ def _evaluate_block_moire_potentials_on_grid(
         fourier_phases_q2=le_kw.get('fourier_phases_q2'),
         fourier_const_q2=float(le_kw.get('fourier_const_q2', 0.0)),
     )
+    if n_blocks == 3:
+      pot_kw.update(
+          offset_q3=le_kw.get('offset_q3', (0.0, 0.0)),
+          fourier_gvectors_q3=le_kw.get('fourier_gvectors_q3'),
+          fourier_amps_q3=le_kw.get('fourier_amps_q3'),
+          fourier_phases_q3=le_kw.get('fourier_phases_q3'),
+          fourier_const_q3=float(le_kw.get('fourier_const_q3', 0.0)),
+      )
     x64_prev = jax.config.jax_enable_x64
     jax.config.update('jax_enable_x64', True)
     try:
       pts_jnp = jnp.asarray(r_grid.reshape(-1, 2), dtype=jnp.float64)
-      fn_0 = moire_hamiltonian.make_moire_potential(nspins=(1, 0), **pot_kw)
-      fn_1 = moire_hamiltonian.make_moire_potential(nspins=(0, 1), **pot_kw)
-      v0 = np.asarray(jax.vmap(fn_0)(pts_jnp), dtype=np.float64).reshape(n1, n2)
-      v1 = np.asarray(jax.vmap(fn_1)(pts_jnp), dtype=np.float64).reshape(n1, n2)
+      if n_blocks == 2:
+        fn_0 = moire_hamiltonian.make_moire_potential(nspins=(1, 0), **pot_kw)
+        fn_1 = moire_hamiltonian.make_moire_potential(nspins=(0, 1), **pot_kw)
+        v0 = np.asarray(jax.vmap(fn_0)(pts_jnp), dtype=np.float64).reshape(
+            n1, n2
+        )
+        v1 = np.asarray(jax.vmap(fn_1)(pts_jnp), dtype=np.float64).reshape(
+            n1, n2
+        )
+        return v0, v1
+      fn_0 = moire_hamiltonian.make_moire_potential(
+          nspins=(1, 0, 0, 0, 0, 0), **pot_kw
+      )
+      fn_1 = moire_hamiltonian.make_moire_potential(
+          nspins=(0, 0, 1, 0, 0, 0), **pot_kw
+      )
+      fn_2 = moire_hamiltonian.make_moire_potential(
+          nspins=(0, 0, 0, 0, 1, 0), **pot_kw
+      )
+      v0 = np.asarray(jax.vmap(fn_0)(pts_jnp), dtype=np.float64).reshape(
+          n1, n2
+      )
+      v1 = np.asarray(jax.vmap(fn_1)(pts_jnp), dtype=np.float64).reshape(
+          n1, n2
+      )
+      v2 = np.asarray(jax.vmap(fn_2)(pts_jnp), dtype=np.float64).reshape(
+          n1, n2
+      )
     finally:
       jax.config.update('jax_enable_x64', x64_prev)
-    return v0, v1
+    return v0, v1, v2
 
   if not bool(spec['anisotropic']):
     pot_kw_iso = dict(
@@ -946,6 +1085,8 @@ def _evaluate_block_moire_potentials_on_grid(
       v1 = np.asarray(jax.vmap(fn_1)(pts_jnp), dtype=np.float64).reshape(n1, n2)
     finally:
       jax.config.update('jax_enable_x64', x64_prev)
+    if n_blocks == 3:
+      return v0, v1, np.zeros((n1, n2), dtype=np.float64)
     return v0, v1
 
   # Standalone anisotropic / multi-harmonic Fourier evaluation (for 3a34a4f):
@@ -1016,7 +1157,20 @@ def _evaluate_block_moire_potentials_on_grid(
       le_kw.get('fourier_phases_q2' if has_q2 else 'fourier_phases_h'),
       float(le_kw.get('fourier_const_q2' if has_q2 else 'fourier_const_h', 0.0)),
   )
-  return v0, v1
+  if n_blocks == 2:
+    return v0, v1
+  v2 = _eval_aniso_layer(
+      0.0,
+      0.0,
+      le_kw.get('offset_q3', (0.0, 0.0)),
+      spec['prim_lat'],
+      None,
+      le_kw.get('fourier_gvectors_q3'),
+      le_kw.get('fourier_amps_q3'),
+      le_kw.get('fourier_phases_q3'),
+      float(le_kw.get('fourier_const_q3', 0.0)),
+  )
+  return v0, v1, v2
 
 
 def _compute_ewald_self_and_g0_constant_hartree(spec: dict[str, Any]) -> float:
@@ -1025,9 +1179,14 @@ def _compute_ewald_self_and_g0_constant_hartree(spec: dict[str, Any]) -> float:
   block_ids = _channel_block_ids(nspins, spec['is_moire'])
   n0 = sum(int(n) for n, b in zip(nspins, block_ids) if b == 0)
   n1 = sum(int(n) for n, b in zip(nspins, block_ids) if b == 1)
-  n_tot = n0 + n1
+  n_tot = sum(int(n) for n in nspins)
   if n_tot == 0:
     return 0.0
+  d_bohr = float(spec['interlayer_distance'])
+  if d_bohr > 0.0 and len(set(block_ids)) > 2:
+    raise ValueError(
+        'Interlayer distance d > 0 is not supported for >2 carrier blocks.'
+    )
 
   x64_prev = jax.config.jax_enable_x64
   jax.config.update('jax_enable_x64', True)
@@ -1048,7 +1207,6 @@ def _compute_ewald_self_and_g0_constant_hartree(spec: dict[str, Any]) -> float:
     jax.config.update('jax_enable_x64', x64_prev)
 
   const_ha = float(n_tot) * e_self_1e
-  d_bohr = float(spec['interlayer_distance'])
   if bool(spec['include_capacitor']) and d_bohr > 0.0 and n0 > 0 and n1 > 0:
     area = abs(float(np.linalg.det(spec['sim_lat'])))
     inter_sign = -1.0 if bool(spec['same_charge_valleys']) else 1.0
@@ -1198,12 +1356,14 @@ def solve_moire_plane_wave_uhf(
       np.round(m2_r) < (n2 // 2)
   )
 
-  w0, w1 = spec['w_inv_mass']
-  t_k_blocks = (
+  t_k_blocks = tuple(
       0.5
-      * (w0[0, 0] * gx_r**2 + 2.0 * w0[0, 1] * gx_r * gy_r + w0[1, 1] * gy_r**2),
-      0.5
-      * (w1[0, 0] * gx_r**2 + 2.0 * w1[0, 1] * gx_r * gy_r + w1[1, 1] * gy_r**2),
+      * (
+          wb[0, 0] * gx_r**2
+          + 2.0 * wb[0, 1] * gx_r * gy_r
+          + wb[1, 1] * gy_r**2
+      )
+      for wb in spec['w_inv_mass']
   )
 
   eps_r = float(spec['dielectric_constant'])
@@ -1226,8 +1386,7 @@ def solve_moire_plane_wave_uhf(
       w_intra_r * np.fft.rfft2(delta_00), s=(n1, n2)
   )
 
-  v0_grid, v1_grid = _evaluate_block_moire_potentials_on_grid(spec, r_grid)
-  v_blocks = (v0_grid, v1_grid)
+  v_blocks = _evaluate_block_moire_potentials_on_grid(spec, r_grid)
   e_ewald_const = _compute_ewald_self_and_g0_constant_hartree(spec)
 
   nspins = spec['nspins']
@@ -1255,6 +1414,7 @@ def solve_moire_plane_wave_uhf(
   ch_groups = [
       np.where(orb_ch_arr == ch_i)[0] for ch_i, _, _ in active_specs
   ]
+  use_coplanar_single_hartree = len(v_blocks) > 2
   blk0_mask = orb_blk_arr == 0
   blk1_mask = orb_blk_arr == 1
   has_blk0 = bool(np.any(blk0_mask))
@@ -1274,28 +1434,35 @@ def solve_moire_plane_wave_uhf(
     e_moire = float(np.sum(v_orb * (psi**2)) * d_area)
 
     dens = psi**2
-    n0_grid = (
-        np.sum(dens[blk0_mask], axis=0)
-        if has_blk0
-        else np.zeros((n1, n2), dtype=np.float64)
-    )
-    n1_grid = (
-        np.sum(dens[blk1_mask], axis=0)
-        if has_blk1
-        else np.zeros((n1, n2), dtype=np.float64)
-    )
-    n0_k = np.fft.rfft2(n0_grid) if has_blk0 else None
-    n1_k = np.fft.rfft2(n1_grid) if has_blk1 else None
+    if use_coplanar_single_hartree:
+      n_tot_grid = np.sum(dens, axis=0)
+      vh_common = np.fft.irfft2(
+          w_intra_r * np.fft.rfft2(n_tot_grid), s=(n1, n2)
+      )
+      vh_orb = np.broadcast_to(vh_common[None, :, :], psi.shape)
+    else:
+      n0_grid = (
+          np.sum(dens[blk0_mask], axis=0)
+          if has_blk0
+          else np.zeros((n1, n2), dtype=np.float64)
+      )
+      n1_grid = (
+          np.sum(dens[blk1_mask], axis=0)
+          if has_blk1
+          else np.zeros((n1, n2), dtype=np.float64)
+      )
+      n0_k = np.fft.rfft2(n0_grid) if has_blk0 else None
+      n1_k = np.fft.rfft2(n1_grid) if has_blk1 else None
 
-    vh_orb = np.zeros_like(psi)
-    if has_blk0:
-      vh0_k = w_intra_r * n0_k + (w_inter_r * n1_k if has_blk1 else 0.0)
-      vh0 = np.fft.irfft2(vh0_k, s=(n1, n2))
-      vh_orb[blk0_mask] = vh0[None, :, :]
-    if has_blk1:
-      vh1_k = w_intra_r * n1_k + (w_inter_r * n0_k if has_blk0 else 0.0)
-      vh1 = np.fft.irfft2(vh1_k, s=(n1, n2))
-      vh_orb[blk1_mask] = vh1[None, :, :]
+      vh_orb = np.zeros_like(psi)
+      if has_blk0:
+        vh0_k = w_intra_r * n0_k + (w_inter_r * n1_k if has_blk1 else 0.0)
+        vh0 = np.fft.irfft2(vh0_k, s=(n1, n2))
+        vh_orb[blk0_mask] = vh0[None, :, :]
+      if has_blk1:
+        vh1_k = w_intra_r * n1_k + (w_inter_r * n0_k if has_blk0 else 0.0)
+        vh1 = np.fft.irfft2(vh1_k, s=(n1, n2))
+        vh_orb[blk1_mask] = vh1[None, :, :]
 
     e_hartree = 0.5 * float(np.sum(dens * vh_orb) * d_area)
     g_psi = 2.0 * d_area * (t_psi + (v_orb + vh_orb) * psi)
@@ -1342,59 +1509,102 @@ def solve_moire_plane_wave_uhf(
       jitter_idx: int, rng_loc: np.random.Generator
   ) -> np.ndarray:
     """Builds localized Gaussian seed orbitals around classical Wigner minima."""
-    if len(nspins) == 4:
-      b0_up, b0_dn, b1_up, b1_dn = (int(x) for x in nspins)
-    elif spec['is_moire']:
-      b0_up, b0_dn, b1_up, b1_dn = int(nspins[0]), 0, int(nspins[1]), 0
-    else:
-      b0_up, b0_dn, b1_up, b1_dn = int(nspins[0]), int(nspins[1]), 0, 0
+    if len(nspins) in (2, 4):
+      if len(nspins) == 4:
+        b0_up, b0_dn, b1_up, b1_dn = (int(x) for x in nspins)
+      elif spec['is_moire']:
+        b0_up, b0_dn, b1_up, b1_dn = int(nspins[0]), 0, int(nspins[1]), 0
+      else:
+        b0_up, b0_dn, b1_up, b1_dn = int(nspins[0]), int(nspins[1]), 0, 0
 
-    v0_span = float(np.max(v0_grid) - np.min(v0_grid))
-    v1_span = float(np.max(v1_grid) - np.min(v1_grid))
-    jit0 = (0.05 * max(v0_span, 1e-4)) if jitter_idx > 0 else 0.0
-    jit1 = (0.05 * max(v1_span, 1e-4)) if jitter_idx > 0 else 0.0
+      v0_grid, v1_grid = v_blocks[0], v_blocks[1]
+      v0_span = float(np.max(v0_grid) - np.min(v0_grid))
+      v1_span = float(np.max(v1_grid) - np.min(v1_grid))
+      jit0 = (0.05 * max(v0_span, 1e-4)) if jitter_idx > 0 else 0.0
+      jit1 = (0.05 * max(v1_span, 1e-4)) if jitter_idx > 0 else 0.0
 
-    c0_up, c0_dn = _greedy_classical_centers_and_spins(
-        b0_up,
-        b0_dn,
-        v0_grid,
-        np.zeros_like(v0_grid),
-        w_intra_real,
-        r_grid,
-        sim_lat,
-        rng_loc,
-        jitter_scale_ha=jit0,
-    )
-    bias_for_b1 = np.zeros_like(v1_grid)
-    if (b1_up + b1_dn) > 0 and (b0_up + b0_dn) > 0:
-      c0_all = np.concatenate([c0_up, c0_dn], axis=0)
-      n0_seed = np.zeros_like(v0_grid)
-      frac0 = (c0_all @ inv_lat.T) % 1.0
-      for f_pt in frac0:
-        ii0 = int(np.floor(f_pt[0] * n1)) % n1
-        jj0 = int(np.floor(f_pt[1] * n2)) % n2
-        n0_seed[ii0, jj0] += 1.0 / d_area
-      bias_for_b1 = np.fft.irfft2(
-          w_inter_r * np.fft.rfft2(n0_seed), s=(n1, n2)
+      c0_up, c0_dn = _greedy_classical_centers_and_spins(
+          b0_up,
+          b0_dn,
+          v0_grid,
+          np.zeros_like(v0_grid),
+          w_intra_real,
+          r_grid,
+          sim_lat,
+          rng_loc,
+          jitter_scale_ha=jit0,
       )
-    c1_up, c1_dn = _greedy_classical_centers_and_spins(
-        b1_up,
-        b1_dn,
-        v1_grid,
-        bias_for_b1,
-        w_intra_real,
-        r_grid,
-        sim_lat,
-        rng_loc,
-        jitter_scale_ha=jit1,
-    )
+      bias_for_b1 = np.zeros_like(v1_grid)
+      if (b1_up + b1_dn) > 0 and (b0_up + b0_dn) > 0:
+        c0_all = np.concatenate([c0_up, c0_dn], axis=0)
+        n0_seed = np.zeros_like(v0_grid)
+        # Centers come from r_grid; inverting an oblique lattice can yield
+        # values like 23.999999999999996 for grid node 24.
+        indices0 = np.rint(
+            (c0_all @ inv_lat.T) * np.array([n1, n2], dtype=np.float64)
+        ).astype(int)
+        for ii0, jj0 in indices0:
+          n0_seed[ii0 % n1, jj0 % n2] += 1.0 / d_area
+        bias_for_b1 = np.fft.irfft2(
+            w_inter_r * np.fft.rfft2(n0_seed), s=(n1, n2)
+        )
+      c1_up, c1_dn = _greedy_classical_centers_and_spins(
+          b1_up,
+          b1_dn,
+          v1_grid,
+          bias_for_b1,
+          w_intra_real,
+          r_grid,
+          sim_lat,
+          rng_loc,
+          jitter_scale_ha=jit1,
+      )
 
-    if len(nspins) == 4:
-      centers_by_ch = {0: c0_up, 1: c0_dn, 2: c1_up, 3: c1_dn}
-    elif spec['is_moire']:
-      centers_by_ch = {0: c0_up, 1: c1_up}
+      if len(nspins) == 4:
+        centers_by_ch = {0: c0_up, 1: c0_dn, 2: c1_up, 3: c1_dn}
+      elif spec['is_moire']:
+        centers_by_ch = {0: c0_up, 1: c1_up}
+      else:
+        centers_by_ch = {0: c0_up, 1: c0_dn}
     else:
-      centers_by_ch = {0: c0_up, 1: c0_dn}
+      centers_by_ch = {}
+      n_prev_seed = np.zeros((n1, n2), dtype=np.float64)
+      n_prev_count = 0
+      for b_id in range(len(v_blocks)):
+        b_up = int(nspins[2 * b_id])
+        b_dn = int(nspins[2 * b_id + 1])
+        vb = v_blocks[b_id]
+        vb_span = float(np.max(vb) - np.min(vb))
+        jit_b = (0.05 * max(vb_span, 1e-4)) if jitter_idx > 0 else 0.0
+        if (b_up + b_dn) > 0 and n_prev_count > 0:
+          bias_b = np.fft.irfft2(
+              w_intra_r * np.fft.rfft2(n_prev_seed), s=(n1, n2)
+          )
+        else:
+          bias_b = np.zeros_like(vb)
+        cb_up, cb_dn = _greedy_classical_centers_and_spins(
+            b_up,
+            b_dn,
+            vb,
+            bias_b,
+            w_intra_real,
+            r_grid,
+            sim_lat,
+            rng_loc,
+            jitter_scale_ha=jit_b,
+        )
+        centers_by_ch[2 * b_id] = cb_up
+        centers_by_ch[2 * b_id + 1] = cb_dn
+        if (b_up + b_dn) > 0:
+          cb_all = np.concatenate([cb_up, cb_dn], axis=0)
+          # Centers come from r_grid; inverting an oblique lattice can yield
+          # values like 23.999999999999996 for grid node 24.
+          indices = np.rint(
+              (cb_all @ inv_lat.T) * np.array([n1, n2], dtype=np.float64)
+          ).astype(int)
+          for ii_b, jj_b in indices:
+            n_prev_seed[ii_b % n1, jj_b % n2] += 1.0 / d_area
+          n_prev_count += b_up + b_dn
 
     d_nn = float(np.sqrt(omega / max(float(n_tot), 1.0)))
     sigma0 = float(np.clip(0.18 * d_nn, 0.05 * a_char, 0.35 * a_char))
@@ -1427,7 +1637,7 @@ def solve_moire_plane_wave_uhf(
     dm2 = (m2_b[:, None] - m2_b[None, :]) % n2
 
     eig_grids = {}
-    for b_id in (0, 1):
+    for b_id in range(len(v_blocks)):
       if not np.any(orb_blk_arr == b_id):
         continue
       wb = spec['w_inv_mass'][b_id]
@@ -1591,6 +1801,11 @@ def solve_moire_plane_wave_uhf(
     var_2d = float(np.sum(ni.ravel() * np.sum(disp_cm**2, axis=-1)) * d_area)
     orb_sigmas.append(np.sqrt(max(0.5 * var_2d, 1.0)))
   rec_mcmc_width = float(np.clip(np.median(orb_sigmas), 0.5, 0.25 * a_char))
+  if n_tot > 0:
+    # Both UHF burn-in and pretraining propose all N positions simultaneously.
+    # Keep their initial total RMS displacement on the single-orbital scale;
+    # pretraining subsequently adapts this starting value via acceptance.
+    rec_mcmc_width = float(rec_mcmc_width / np.sqrt(float(n_tot)))
 
   # Export strictly interior half-space Fourier modes:
   # m1 in [-(n1/2 - 1), +(n1/2 - 1)], m2 in [-(n2/2 - 1), +(n2/2 - 1)] with
@@ -1882,7 +2097,7 @@ def make_moire_uhf_pretrain_step(
     else:
       mse = sum(
           jnp.mean(cnorm(t_blk[:, None, ...], o_blk))
-          for t_blk, o_blk in zip(target_blocks, orbitals)
+          for t_blk, o_blk in zip(target_blocks, orbitals, strict=True)
       )
     return constants.pmean(mse)
 

@@ -559,26 +559,33 @@ def build_tmose2_continuum_model(
     include_ferroelectric: bool = True,
     ez_use_cell_area: bool = False,
     deterministic_valley_order: bool = False,
+    *,
+    delta_t_q3_mev: float = 0.0,
 ) -> TMoSe2ContinuumModel:
   """Builds the 0-deg P-MoSe2 continuum model and Fourier expansion.
 
-  When ``delta_t_mev == 0``, ``delta_t_q2_mev == 0``, and
-  ``deterministic_valley_order`` is False, valleys in ``model.valleys`` are
+  When ``delta_t_mev == 0``, ``delta_t_q2_mev == 0``, ``delta_t_q3_mev == 0``,
+  and ``deterministic_valley_order`` is False, valleys in ``model.valleys`` are
   sorted by ascending lowest Gamma-point Bloch miniband energy
   ``gamma_energies_mev[0]`` (with absolute offsets retained), so
-  ``model.valleys[0]`` is Ferreira index 3 on the STM lattice. When
-  ``delta_t_mev != 0``, ``delta_t_q2_mev != 0``, or
+  ``model.valleys[0]`` is Ferreira index 3 on the STM lattice. When any of
+  ``delta_t_mev``, ``delta_t_q2_mev``, or ``delta_t_q3_mev`` is non-zero, or
   ``deterministic_valley_order`` is True, valleys are ordered deterministically
-  as ``(Ferreira 3, Ferreira 2 = +-Q_2, Ferreira 1 = +-Q_1)`` so
-  ``valley_index = 2`` always selects ``+-Q_1`` and ``valley_index = 1`` selects
-  ``+-Q_2``.
+  as ``(Ferreira 3 = +-Q_3, Ferreira 2 = +-Q_2, Ferreira 1 = +-Q_1)`` so
+  ``valley_index = 2`` always selects ``+-Q_1``, ``valley_index = 1`` selects
+  ``+-Q_2``, and ``valley_index = 0`` selects ``+-Q_3`` (with ``delta_t_q3_mev``
+  scaling the Ferreira 3 ``tQ1``/``tQ2`` tunneling amplitudes symmetrically
+  around ``11 meV``).
   """
   dt_val = float(delta_t_mev)
   dt_q2_val = float(delta_t_q2_mev)
+  dt_q3_val = float(delta_t_q3_mev)
   if not np.isfinite(dt_val):
     raise ValueError(f'delta_t_mev must be finite, got {delta_t_mev!r}.')
   if not np.isfinite(dt_q2_val):
     raise ValueError(f'delta_t_q2_mev must be finite, got {delta_t_q2_mev!r}.')
+  if not np.isfinite(dt_q3_val):
+    raise ValueError(f'delta_t_q3_mev must be finite, got {delta_t_q3_mev!r}.')
   fourier_cutoff = int(fourier_cutoff)
   if fourier_cutoff < 1 or fourier_cutoff >= grid_n // 2:
     raise ValueError(
@@ -706,6 +713,9 @@ def build_tmose2_continuum_model(
     elif f_idx == 2 and abs(dt_q2_val) > 1e-12:
       t1_scale = (11.0 + dt_q2_val) / 11.0
       t2_scale = (11.0 - dt_q2_val) / 11.0
+    elif f_idx == 3 and abs(dt_q3_val) > 1e-12:
+      t1_scale = (11.0 + dt_q3_val) / 11.0
+      t2_scale = (11.0 - dt_q3_val) / 11.0
     else:
       t1_scale = 1.0
       t2_scale = 1.0
@@ -789,6 +799,7 @@ def build_tmose2_continuum_model(
   if (
       abs(dt_val) <= 1e-12
       and abs(dt_q2_val) <= 1e-12
+      and abs(dt_q3_val) <= 1e-12
       and not bool(deterministic_valley_order)
   ):
     valley_list.sort(key=lambda v: (v.gamma_energies_mev[0], v.min_energy_mev))

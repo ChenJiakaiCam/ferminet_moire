@@ -91,8 +91,11 @@ class BilayerEwaldSum:
     Args:
       lattice: Shape ``(2, 2)`` simulation supercell matrix (columns are direct
         lattice vectors).
-      nspins: Sequence ``(n_e_up, n_e_down, n_h_up, n_h_down)`` (4 channels) or
-        ``(n_electrons, n_holes)`` (2 channels) of particle counts.
+      nspins: Sequence of particle counts per channel: ``(n_electrons, n_holes)``
+        (2 channels), ``(n_e_up, n_e_down, n_h_up, n_h_down)`` (4 channels / 2
+        carrier blocks), or an even-length ``>= 6`` multi-valley tuple (e.g.
+        6 channels / 3 valleys, which requires ``same_charge_valleys=True`` and
+        ``interlayer_distance=0.0``).
       interlayer_distance: Out-of-plane distance ``d >= 0`` between electron and
         hole layers in Bohr.
       dielectric_constant: Relative dielectric constant ``epsilon_r > 0``.
@@ -120,10 +123,14 @@ class BilayerEwaldSum:
         ``include_capacitor=True``, since a net-charged periodic bilayer has an
         ambiguous ``G = 0`` electrostatic energy unless the neutralizing
         background convention is explicitly chosen.
-        
+
+      same_charge_valleys: If True, treats all carrier blocks as repulsive
+        like-charge electrons (e.g. two or three coplanar valleys ``+-Q_1``,
+        ``+-Q_2``, ``+-Q_3``). Required (along with ``interlayer_distance=0.0``)
+        whenever ``nspins`` defines more than 2 carrier blocks.
     """
-    
-    self.n_electrons, self.n_holes = geometry.layer_particle_counts(nspins)
+
+    block_counts = geometry.carrier_block_counts(nspins)
     if interlayer_distance < 0.0:
       raise ValueError(
           f'interlayer_distance must be >= 0, got {interlayer_distance}.'
@@ -134,6 +141,20 @@ class BilayerEwaldSum:
       )
     if nlatvec < 0:
       raise ValueError(f'nlatvec must be >= 0, got {nlatvec}.')
+
+    if len(block_counts) == 2:
+      self.n_electrons, self.n_holes = block_counts
+    else:
+      if not bool(same_charge_valleys) or float(interlayer_distance) != 0.0:
+        raise ValueError(
+            f'BilayerEwaldSum with >2 carrier blocks (got {len(block_counts)} '
+            f'blocks from nspins={nspins}) requires same_charge_valleys=True '
+            f'and interlayer_distance=0.0, got '
+            f'same_charge_valleys={bool(same_charge_valleys)}, '
+            f'interlayer_distance={float(interlayer_distance)}.'
+        )
+      self.n_electrons = sum(block_counts)
+      self.n_holes = 0
   
     self.latvec_np = geometry.validate_lattice_2d(lattice) # Note this is the supercell lattice, not the moire unit cell lattice
     self.interlayer_distance = float(interlayer_distance)
@@ -401,7 +422,9 @@ def make_bilayer_ewald_potential(
 
   Args:
     lattice: Shape ``(2, 2)`` simulation supercell matrix (columns are vectors).
-    nspins: Sequence ``(n_electrons, n_holes)`` or 4-channel spin/valley tuple.
+    nspins: Sequence ``(n_electrons, n_holes)`` (2 channels), 4-channel
+      spin/valley tuple (2 blocks), or even-length ``>= 6`` multi-valley tuple
+      (e.g. 6 channels / 3 coplanar like-charge valleys).
     interlayer_distance: Out-of-plane separation ``d >= 0`` in Bohr.
     dielectric_constant: Relative dielectric constant ``epsilon_r > 0``.
     ewald_gmax: Reciprocal-space integer cutoff per direction.
@@ -410,8 +433,9 @@ def make_bilayer_ewald_potential(
     include_capacitor: Whether to include the ``G = 0`` capacitor term.
     allow_charged_capacitor: Whether to permit ``include_capacitor=True`` when
       ``n_electrons != n_holes`` and ``interlayer_distance > 0``.
-    same_charge_valleys: If True, treats both carrier blocks as repulsive
-      like-charge electrons (e.g. two valleys ``+-Q_1`` and ``+-Q_2``).
+    same_charge_valleys: If True, treats all carrier blocks as repulsive
+      like-charge electrons (e.g. two or three coplanar valleys ``+-Q_1``,
+      ``+-Q_2``, ``+-Q_3``). Required when ``nspins`` defines >2 blocks.
 
   Returns:
     Callable ``potential_fn(positions) -> scalar`` returning ``U_ee + U_hh + U_eh``.
