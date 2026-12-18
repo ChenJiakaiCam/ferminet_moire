@@ -514,7 +514,17 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
 
   # Create parameters, network, and vmaped/pmaped derivations
 
-  if cfg.pretrain.method == 'hf' and cfg.pretrain.iterations > 0:
+  is_agp_network = (
+      cfg.network.network_type == 'ferminet'
+      and bool(cfg.network.ferminet.get('agp', False))
+  )
+  wants_pretrain = (
+      bool(cfg.pretrain.method)
+      and str(cfg.pretrain.method).lower() != 'none'
+      and (cfg.pretrain.iterations or 0) > 0
+  )
+
+  if not is_agp_network and cfg.pretrain.method == 'hf' and cfg.pretrain.iterations > 0:
     hartree_fock = pretrain.get_hf(
         pyscf_mol=cfg.system.get('pyscf_mol'),
         molecule=cfg.system.molecule,
@@ -675,6 +685,8 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       checkpoint.find_last_checkpoint(ckpt_save_path) or
       checkpoint.find_last_checkpoint(ckpt_restore_path))
 
+  agp_layout = networks.agp_checkpoint_layout(nspins, network.options)
+
   moire_uhf = None
   if ckpt_restore_filename:
     (t_init,
@@ -683,8 +695,30 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
      opt_state_ckpt,
      mcmc_width_ckpt,
      density_state_ckpt) = checkpoint.restore(
-         ckpt_restore_filename, cfg.batch_size)
+         ckpt_restore_filename,
+         cfg.batch_size,
+         expected_agp_layout=agp_layout,
+     )
+    if not is_agp_network and isinstance(params, dict) and 'agp' in params:
+      raise ValueError(
+          'Restored checkpoint contains AGP parameters, but AGP is disabled '
+          '(cfg.network.ferminet.agp=False).'
+      )
+    if t_init == 0 and is_agp_network and wants_pretrain:
+      raise ValueError(
+          'Hartree-Fock / UHF orbital pretraining is not supported with AGP '
+          'FermiNet (cfg.network.ferminet.agp=True). Set '
+          'cfg.pretrain.method = None and cfg.pretrain.iterations = 0 '
+          '(as in Lou et al., Phys. Rev. X 14, 021030, 2024).'
+      )
   else:
+    if is_agp_network and wants_pretrain:
+      raise ValueError(
+          'Hartree-Fock / UHF orbital pretraining is not supported with AGP '
+          'FermiNet (cfg.network.ferminet.agp=True). Set '
+          'cfg.pretrain.method = None and cfg.pretrain.iterations = 0 '
+          '(as in Lou et al., Phys. Rev. X 14, 021030, 2024).'
+      )
     logging.info('No checkpoint found. Training new model.')
     if (
         uhf_pretrain.is_uhf_pretrain_method(cfg.pretrain.method)
@@ -1504,6 +1538,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
               opt_state,
               mcmc_width,
               density_state=gathered_density_state,
+              agp_layout=agp_layout,
           )
         time_of_last_ckpt = time.time()
 
