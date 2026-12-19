@@ -16,8 +16,9 @@
 
 import dataclasses
 import datetime
+import json
 import os
-from typing import Optional
+from typing import Any, Mapping, Optional
 import zipfile
 
 from absl import logging
@@ -133,7 +134,9 @@ def save(save_path: str,
          params,
          opt_state,
          mcmc_width,
-         density_state: Optional[observables.DensityState] = None) -> str:
+         density_state: Optional[observables.DensityState] = None,
+         *,
+         agp_layout: Optional[Mapping[str, Any]] = None) -> str:
   """Saves checkpoint information to a npz file.
 
   Args:
@@ -146,6 +149,9 @@ def save(save_path: str,
     opt_state: optimization state.
     mcmc_width: width to use in the MCMC proposal distribution.
     density_state: optional state of the density matrix calculation
+    agp_layout: optional JSON-serializable AGP layout metadata saved separately
+      from the parameter pytree (omitted when None so Slater checkpoints are
+      unchanged).
 
   Returns:
     path to checkpoint file.
@@ -153,6 +159,7 @@ def save(save_path: str,
   ckpt_filename = os.path.join(save_path, f'qmcjax_ckpt_{t:06d}.npz')
   tmp_filename = f'{ckpt_filename}.tmp.{os.getpid()}'
   logging.info('Saving checkpoint %s', ckpt_filename)
+  extra = {} if agp_layout is None else {'agp_layout': json.dumps(agp_layout)}
   with open(tmp_filename, 'wb') as f:
     np.savez(
         f,
@@ -162,12 +169,16 @@ def save(save_path: str,
         opt_state=np.asarray(opt_state, dtype=object),
         mcmc_width=mcmc_width,
         density_state=(dataclasses.asdict(density_state)  # pyrefly: ignore[bad-argument-type]
-                       if density_state else None))
+                       if density_state else None),
+        **extra)
   os.replace(tmp_filename, ckpt_filename)
   return ckpt_filename
 
 
-def restore(restore_filename: str, batch_size: Optional[int] = None):
+def restore(restore_filename: str,
+            batch_size: Optional[int] = None,
+            *,
+            expected_agp_layout: Optional[Mapping[str, Any]] = None):
   """Restores data saved in a checkpoint.
 
   Args:
@@ -175,6 +186,9 @@ def restore(restore_filename: str, batch_size: Optional[int] = None):
     batch_size: total batch size to be used. If present, check the data saved in
       the checkpoint is consistent with the batch size requested for the
       calculation.
+    expected_agp_layout: optional AGP layout metadata to validate against the
+      checkpoint. When None (default), no AGP layout check is enforced so
+      existing standalone evaluation scripts continue to work unchanged.
 
   Returns:
     (t, data, params, opt_state, mcmc_width) tuple, where
@@ -187,8 +201,9 @@ def restore(restore_filename: str, batch_size: Optional[int] = None):
 
   Raises:
     ValueError: if the total batch size is not equal to the number of MCMC
-    configurations in data, or if the total number of MCMC configurations is not
-    divisible by the total number of devices.
+    configurations in data, if the total number of MCMC configurations is not
+    divisible by the total number of devices, or if ``expected_agp_layout``
+    does not match the checkpoint.
   """
   logging.info('Loading checkpoint %s', restore_filename)
   with open(restore_filename, 'rb') as f:
@@ -198,6 +213,25 @@ def restore(restore_filename: str, batch_size: Optional[int] = None):
     t = ckpt_data['t'].tolist() + 1  # Return the iterations completed.
     data = networks.FermiNetData(**ckpt_data['data'].item())
     params = ckpt_data['params'].tolist()
+    if expected_agp_layout is not None:
+      if not isinstance(params, Mapping) or 'agp' not in params:
+        raise ValueError(
+            'Expected AGP parameters in checkpoint, but none were found '
+            '(is this a Slater FermiNet checkpoint?).'
+        )
+      if 'agp_layout' in ckpt_data:
+        saved = json.loads(ckpt_data['agp_layout'].item())
+        if saved != dict(expected_agp_layout):
+          raise ValueError(
+              f'AGP checkpoint layout mismatch: saved {saved}, '
+              f'requested {dict(expected_agp_layout)}.'
+          )
+      else:
+        logging.warning(
+            'Legacy AGP checkpoint %s has no agp_layout metadata. Verify '
+            'nspins, agp_pairing, full_det, and agp_two_electron_symmetric.',
+            restore_filename,
+        )
     opt_state = ckpt_data['opt_state'].tolist()
     mcmc_width = jnp.array(ckpt_data['mcmc_width'].tolist())
     if ckpt_data['density_state']:

@@ -316,6 +316,42 @@ def default() -> ml_collections.ConfigDict:
               # electron_nuclear_aux_dims and nuclear_embedding_dim to also be
               # set. Length as for schnet_electron_electron_convolutions.
               'schnet_electron_nuclear_convolutions': (),
+              # Opt-in Antisymmetric Geminal Power (AGP / AGPs) FermiNet
+              # determinant head following Lou et al., Phys. Rev. X 14, 021030
+              # (2024) [arXiv:2305.06989] and Lou et al., arXiv:2604.24883
+              # (2026). Defaults to False for 100% backwards compatibility with
+              # Slater FermiNet. When using PBC multiwave envelopes with
+              # agp=True, keep distinct_kpoints_init=False (the default) so
+              # determinants k >= 1 are not exponentially suppressed at init.
+              'agp': False,
+              # When agp=True, include the final two-electron stream in the
+              # FermiNet geminal (Lou et al. 2024 Eq. (19) / 2026 Appendix).
+              # When False, use only the one-electron stream (Lou et al. 2024
+              # Eq. (17)). Ignored when agp=False.
+              'agp_use_two_electron_stream': True,
+              # Channel pairing mode when agp=True:
+              # - 'interlayer' (default): for 2-channel (n_0, n_1), pairs
+              #   channel 0 with channel 1 (full_det has no effect); for
+              #   4-channel moire bilayers (n_e_up, n_e_dn, n_h_up, n_h_dn),
+              #   pairs all electrons against all holes in a single dense
+              #   max(N_e, N_h) matrix when full_det=True, or into two
+              #   parallel-spin blocks (e_up, h_up) and (e_dn, h_dn) when
+              #   full_det=False.
+              # - 'intralayer': pairs adjacent spin channels (2m, 2m+1) within
+              #   each layer/valley (supports 2, 4, 6, ... channels; full_det
+              #   has no effect). Note that for a 2-channel tuple (n_0, n_1)
+              #   there is only a single pair of channels, so both modes pair
+              #   channel 0 with channel 1; use a 4-tuple for bilayers where
+              #   intra- vs inter-layer pairing must be distinguished.
+              # Ignored when agp=False.
+              'agp_pairing': 'interlayer',
+              # When agp=True and agp_use_two_electron_stream=True, symmetrize
+              # the two-electron pair-feature term as h^{L,ab}_{ij} * h^{L,ba}_{ji}
+              # (Lou et al. 2024 Eq. (19)) if True, or use the raw directed
+              # features h^{L,ab}_{ij} if False. Note this symmetrizes only the
+              # two-electron geminal term (not a global S=0 singlet constraint
+              # on the full network). Ignored when agp=False.
+              'agp_two_electron_symmetric': True,
           },
           # Only used if network_type is 'psiformer'.
           'psiformer': {

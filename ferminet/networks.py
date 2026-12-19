@@ -327,6 +327,19 @@ class FermiNetOptions(BaseNetworkOptions):
       are combined into permutation-equivariant features and passed into the
       final orbital-shaping layer. Otherwise, just the output of the
       one-electron stream is passed into the orbital-shaping layer.
+    agp: If True, use an Antisymmetric Geminal Power (AGP / AGPs) pairing
+      determinant head following Lou et al., Phys. Rev. X 14, 021030 (2024)
+      and arXiv:2604.24883 (2026) instead of single-particle Slater orbitals.
+      Defaults to False for 100% backwards compatibility.
+    agp_use_two_electron_stream: If True (and agp=True), include the layer-L
+      two-electron stream contribution in the FermiNet geminal.
+    agp_pairing: Pairing channel convention when agp=True. Either
+      'interlayer' (default; pairs layer 0 with layer 1 for 2- or 4-channel
+      bilayers) or 'intralayer' (pairs adjacent spin channels (2m, 2m+1)).
+    agp_two_electron_symmetric: If True (and agp=True with
+      agp_use_two_electron_stream=True), use the symmetrized product
+      ``h_two[a, b] * h_two[b, a]^T`` matching Lou et al. (2024) Eq. (19).
+      If False, use the directed ``h_two[a, b]`` features directly.
   """
 
   hidden_dims: FermiLayers = ((256, 32), (256, 32), (256, 32), (256, 32))
@@ -336,6 +349,10 @@ class FermiNetOptions(BaseNetworkOptions):
   electron_nuclear_aux_dims: Tuple[int, ...] = ()
   schnet_electron_nuclear_convolutions: Tuple[int, ...] = ()
   use_last_layer: bool = False
+  agp: bool = False
+  agp_use_two_electron_stream: bool = True
+  agp_pairing: str = 'interlayer'
+  agp_two_electron_symmetric: bool = True
 
 
 # Network class.
@@ -682,7 +699,11 @@ def make_schnet_electron_nuclear_convolution():
 
 
 def make_fermi_net_layers(
-    nspins: Tuple[int, int], natoms: int, options: FermiNetOptions
+    nspins: Tuple[int, int],
+    natoms: int,
+    options: FermiNetOptions,
+    *,
+    return_two_electron: bool = False,
 ) -> Tuple[InitLayersFn, ApplyLayersFn]:
   """Creates the permutation-equivariant and interaction layers for FermiNet.
 
@@ -690,6 +711,10 @@ def make_fermi_net_layers(
     nspins: Tuple with number of spin up and spin down electrons.
     natoms: number of atoms.
     options: network options.
+    return_two_electron: If True, also update the two-electron stream in the
+      final layer and return ``((output_dim_one, output_dim_two), params)``
+      from ``init`` and ``(h_to_orbitals, h_two_full)`` from ``apply`` (used
+      by AGP geminals). Defaults to False for exact backwards compatibility.
 
   Returns:
     Tuple of init, apply functions.
@@ -843,7 +868,8 @@ def make_fermi_net_layers(
           include_bias=True,
       )
 
-      if i < len(options.hidden_dims) - 1 or options.use_last_layer:
+      is_last_hidden = i == len(options.hidden_dims) - 1
+      if not is_last_hidden or options.use_last_layer:
         ndouble_channels = 2 if options.separate_spin_channels else 1
         layer_params['double'] = []
         for ichannel in range(ndouble_channels):
@@ -867,10 +893,34 @@ def make_fermi_net_layers(
               include_bias=True,
           )
           dims_e_aux_in = options.electron_nuclear_aux_dims[i]
+      elif return_two_electron:
+        # Final layer two-electron update solely for AGP geminals (when
+        # use_last_layer=False). If separate_spin_channels=True (2-channel),
+        # AGP only consumes antiparallel pairs (0,1) and (1,0), so avoid
+        # creating an unused parallel-spin parameter block that would have
+        # zero gradient under KFAC.
+        if options.separate_spin_channels:
+          layer_params['double_antiparallel'] = (
+              network_blocks.init_linear_layer(
+                  double_keys[1],
+                  in_dim=dims_two_in,
+                  out_dim=dims_two_out,
+                  include_bias=True,
+              )
+          )
+        else:
+          layer_params['double'] = network_blocks.init_linear_layer(
+              double_keys[0],
+              in_dim=dims_two_in,
+              out_dim=dims_two_out,
+              include_bias=True,
+          )
 
       layers.append(layer_params)
       dims_one_in = dims_one_out
       dims_two_in = dims_two_out
+
+    dims_two_out_final = dims_two_in
 
     if options.use_last_layer:
       layers.append({})
@@ -902,6 +952,8 @@ def make_fermi_net_layers(
 
     params['streams'] = layers
 
+    if return_two_electron:
+      return (output_dims, dims_two_out_final), params
     return output_dims, params
 
   def electron_electron_convolution(
@@ -967,6 +1019,11 @@ def make_fermi_net_layers(
           for prev, param in zip(h_two, params_double)
       ]
       h_two = tuple(residual(prev, new) for prev, new in zip(h_two, h_two_next))
+    elif 'double_antiparallel' in params:
+      h_two_anti_next = jnp.tanh(
+          network_blocks.linear_layer(h_two[1], **params['double_antiparallel'])  # pyrefly: ignore[bad-unpacking, missing-argument]
+      )
+      h_two = (h_two[0], residual(h_two[1], h_two_anti_next))
     if h_elec_ion is not None and 'electron_ion' in params:
       h_elec_ion = network_blocks.linear_layer(  # pyrefly: ignore[missing-argument]
           h_elec_ion, **params['electron_ion']  # pyrefly: ignore[bad-unpacking]
@@ -1060,6 +1117,22 @@ def make_fermi_net_layers(
       # Didn't apply the final two-electron and auxiliary layers. Just forward
       # the output of the one-electron stream to the orbital projection layer.
       h_to_orbitals = h_one
+
+    if return_two_electron:
+      if options.separate_spin_channels:
+        if 'double_antiparallel' in params['streams'][-1]:
+          # Parallel-spin entries are unused by 2-channel AGP geminals; pad
+          # with zeros matching h_two[1]'s trailing dim so _combine_spin_pairs
+          # works even when hidden_dims[-2][1] != hidden_dims[-1][1].
+          parallel_pad = jnp.zeros(
+              (h_two[0].shape[0], h_two[1].shape[-1]), dtype=h_two[1].dtype
+          )
+          h_two_full = _combine_spin_pairs(parallel_pad, h_two[1], nspins)
+        else:
+          h_two_full = _combine_spin_pairs(h_two[0], h_two[1], nspins)
+      else:
+        h_two_full = h_two[0]
+      return h_to_orbitals, h_two_full
 
     return h_to_orbitals
 
@@ -1255,6 +1328,685 @@ def make_orbitals(
   return init, apply
 
 
+def _resolve_agp_blocks(
+    nspins: Sequence[int],
+    full_det: bool,
+    agp_pairing: str,
+) -> Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]:
+  """Resolves non-empty AGP pairing blocks ``((channels_a, channels_b), ...)``.
+
+  Each returned block pairs the fermion channels in ``channels_a`` (rows of the
+  geminal block) with the fermion channels in ``channels_b`` (columns of the
+  geminal block), padding with unpaired single-particle orbitals when
+  ``sum(nspins[a]) != sum(nspins[b])`` as in Lou et al., Phys. Rev. X 14,
+  021030 (2024) Eq. (31) and arXiv:2604.24883 (2026) Eq. (1).
+
+  Args:
+    nspins: Particle counts per fermion channel.
+    full_det: For 4-channel ``'interlayer'`` pairing, True pairs all electron
+      channels ``(0, 1)`` against all hole channels ``(2, 3)`` in a single
+      dense ``max(N_e, N_h)`` AGP determinant; False separates into two
+      parallel-spin AGP blocks ``((0,), (2,))`` and ``((1,), (3,))``. Has no
+      effect for 2-channel systems or ``'intralayer'`` pairing.
+    agp_pairing: Either ``'interlayer'`` or ``'intralayer'``. For 2-channel
+      ``(n_0, n_1)`` systems, both modes pair channel 0 with channel 1; use a
+      4-channel tuple to distinguish intra-layer from inter-layer pairing in a
+      bilayer.
+
+  Returns:
+    Tuple of ``(active_a, active_b)`` channel-index tuples with empty channels
+    and completely empty blocks pruned.
+  """
+  if agp_pairing not in ('interlayer', 'intralayer'):
+    raise ValueError(
+        f"Unsupported agp_pairing={agp_pairing!r}; expected 'interlayer' or "
+        "'intralayer'."
+    )
+  if any(s < 0 for s in nspins):
+    raise ValueError(f'Particle counts in nspins must be non-negative: {nspins}')
+  if sum(nspins) == 0:
+    raise ValueError('No electrons present!')
+
+  n_ch = len(nspins)
+  if n_ch == 2:
+    raw_blocks: Sequence[Tuple[Tuple[int, ...], Tuple[int, ...]]] = (
+        ((0,), (1,)),
+    )
+  elif agp_pairing == 'interlayer':
+    if n_ch != 4:
+      raise ValueError(
+          "agp_pairing='interlayer' requires 2 or 4 fermion channels "
+          f'(e.g. (N_e, N_h) or (N_e_up, N_e_dn, N_h_up, N_h_dn)), got {nspins}.'
+      )
+    if full_det:
+      raw_blocks = (((0, 1), (2, 3)),)
+    else:
+      raw_blocks = (((0,), (2,)), ((1,), (3,)))
+  else:  # agp_pairing == 'intralayer'
+    if n_ch < 2 or n_ch % 2 != 0:
+      raise ValueError(
+          "agp_pairing='intralayer' requires an even number (>= 2) of fermion "
+          f'channels, got {nspins}.'
+      )
+    raw_blocks = tuple(((2 * m,), (2 * m + 1,)) for m in range(n_ch // 2))
+
+  blocks = []
+  for group_a, group_b in raw_blocks:
+    active_a = tuple(c for c in group_a if nspins[c] > 0)
+    active_b = tuple(c for c in group_b if nspins[c] > 0)
+    if active_a or active_b:
+      blocks.append((active_a, active_b))
+  return tuple(blocks)
+
+
+def agp_checkpoint_layout(
+    nspins: Sequence[int],
+    options: BaseNetworkOptions,
+) -> Optional[dict[str, Any]]:
+  """Returns canonical JSON-serializable AGP layout metadata for checkpoints.
+
+  Returns ``None`` when ``options`` is not an AGP ``FermiNetOptions`` instance
+  (or ``options.agp`` is False), so Slater checkpoints remain unchanged.
+  Both ``train.py`` and standalone evaluation scripts can pass the returned
+  dict as ``expected_agp_layout`` to ``checkpoint.restore()`` to verify that a
+  checkpoint matches ``hidden_dims``, pairing mode, 2e symmetry, Jastrow, etc.
+  """
+  if not isinstance(options, FermiNetOptions) or not options.agp:
+    return None
+  return {
+      'nspins': [int(n) for n in nspins],
+      'hidden_dims': [[int(d1), int(d2)] for d1, d2 in options.hidden_dims],
+      'agp_pairing': str(options.agp_pairing),
+      'full_det': bool(options.full_det),
+      'agp_use_two_electron_stream': bool(options.agp_use_two_electron_stream),
+      'agp_two_electron_symmetric': bool(options.agp_two_electron_symmetric),
+      'complex_output': bool(options.complex_output),
+      'bias_orbitals': bool(options.bias_orbitals),
+      'determinants': int(options.determinants),
+      'states': int(options.states),
+      'separate_spin_channels': bool(options.separate_spin_channels),
+      'use_last_layer': bool(options.use_last_layer),
+      'jastrow': options.jastrow.name,
+  }
+
+
+def make_agp_orbitals(
+    nspins: Sequence[int],
+    charges: jnp.ndarray,
+    options: FermiNetOptions,
+    equivariant_layers: Tuple[Any, Any],
+):
+  """Returns init, apply pair for AGP / AGPs FermiNet geminal determinants.
+
+  Implements the Antisymmetric Geminal Power singlet (AGPs) FermiNet ansatz of
+  Wan Tong Lou et al., Phys. Rev. X 14, 021030 (2024) [arXiv:2305.06989] and
+  its imbalanced generalization [arXiv:2604.24883], extended to 2-channel
+  ``(N_e, N_h)`` and 4-channel ``(N_e_up, N_e_dn, N_h_up, N_h_dn)`` moire
+  bilayers (as well as intra-layer spin-singlet pairing):
+
+    phi^k_{ab}(r^a_i, r^b_j) = [
+        w^k_{1,ab} . (h^{L,a}_i * h^{L,b}_j)
+        + w^k_{2,ab} . (h^{L,ab}_{ij} * h^{L,ba}_{ji})   # optional 2e stream
+        + g^k_{ab}                                        # optional bias
+    ] * chi^{k,a}(r^a_i) * chi^{k,b}(r^b_j)
+
+  When a pairing block has unequal populations ``N_A != N_B``, the
+  ``|N_A - N_B|`` excess particles are placed into standard FermiNet
+  single-particle orbitals padding the ``max(N_A, N_B) x max(N_A, N_B)``
+  determinant matrix, preserving exact intra-channel fermionic antisymmetry
+  and composite-pair bosonic exchange symmetry. When using PBC multiwave
+  envelopes, keep ``distinct_kpoints_init=False`` (default) so determinants
+  ``k >= 1`` are not exponentially suppressed at initialization.
+
+  Args:
+    nspins: Particle counts per fermion channel.
+    charges: (natom,) array of atomic nuclear charges.
+    options: FermiNetOptions with ``agp=True``.
+    equivariant_layers: Tuple of ``(init, apply)`` functions from
+      ``make_fermi_net_layers(..., return_two_electron=...)``.
+
+  Returns:
+    ``(init, apply)`` pair compatible with ``network_blocks.logdet_matmul``.
+  """
+  equivariant_layers_init, equivariant_layers_apply = equivariant_layers
+  blocks = _resolve_agp_blocks(nspins, options.full_det, options.agp_pairing)
+  has_any_geminal = any(bool(a) and bool(b) for a, b in blocks)
+  use_two_electron_stream = (
+      options.agp_use_two_electron_stream and has_any_geminal
+  )
+
+  active_channel_indices = [c for c, spin in enumerate(nspins) if spin > 0]
+  active_spin_channels = [nspins[c] for c in active_channel_indices]
+  active_spin_partitions = network_blocks.array_partitions(active_spin_channels)
+
+  # Slice boundaries into the full N-particle axis for extracting h_two blocks.
+  channel_starts = [0] + list(network_blocks.array_partitions(nspins))
+  channel_slices = [
+      slice(channel_starts[c], channel_starts[c] + nspins[c])
+      for c in range(len(nspins))
+  ]
+
+  num_states = max(options.states, 1)
+  num_dets_total = options.determinants * num_states
+  complex_mult = 2 if options.complex_output else 1
+
+  # Precompute per-block dimensions and per-active-channel envelope sizes.
+  block_specs = []
+  env_dims_by_channel = {}
+  total_det_dim = 0
+  for active_a, active_b in blocks:
+    n_a = sum(nspins[c] for c in active_a)
+    n_b = sum(nspins[c] for c in active_b)
+    has_geminal = n_a > 0 and n_b > 0
+    u_a = max(n_a - n_b, 0)
+    u_b = max(n_b - n_a, 0)
+    total_det_dim += max(n_a, n_b)
+    gem_env_count = num_dets_total if has_geminal else 0
+    for c in active_a:
+      assert c not in env_dims_by_channel
+      env_dims_by_channel[c] = gem_env_count + u_a * num_dets_total
+    for c in active_b:
+      assert c not in env_dims_by_channel
+      env_dims_by_channel[c] = gem_env_count + u_b * num_dets_total
+    block_specs.append({
+        'active_a': active_a,
+        'active_b': active_b,
+        'has_geminal': has_geminal,
+        'u_a': u_a,
+        'u_b': u_b,
+    })
+
+  env_output_dims = [env_dims_by_channel[c] for c in active_channel_indices]
+
+  # Optional Jastrow factor.
+  jastrow_init, jastrow_apply = jastrows.get_jastrow(
+      options.jastrow, options.lattice, options.ndim, options.jastrow_kwargs
+  )
+
+  def _validate_agp_params(params: Any) -> None:
+    """Validates static AGP parameter structure at JAX trace time.
+
+    Prevents silent truncation by ``zip`` or loop bounds (e.g., hidden-layer
+    count mismatch, dense vs block-diagonal AGP, 1e vs 1e+2e, Jastrow
+    presence, Slater vs AGP, or changed determinants/imbalance/bias),
+    including in standalone evaluation scripts calling ``network.apply``.
+    """
+    if not isinstance(params, Mapping) or 'agp' not in params:
+      raise ValueError(
+          'Missing AGP parameters in params tree; expected an AGP checkpoint '
+          '(cfg.network.ferminet.agp=True).'
+      )
+    if ('jastrow' in params) != (jastrow_init is not None):
+      raise ValueError(
+          'AGP Jastrow parameter mismatch: '
+          f"checkpoint has 'jastrow'={('jastrow' in params)}, "
+          f'network expects {jastrow_init is not None} ({options.jastrow.name}).'
+      )
+
+    # Validate backbone layer count, widths, and two-electron stream keys so
+    # restoring a 4-layer checkpoint into a 3-layer network cannot silently
+    # drop the final hidden layer.
+    layers_params = params.get('layers')
+    streams = (
+        layers_params.get('streams')
+        if isinstance(layers_params, Mapping)
+        else None
+    )
+    expected_streams = len(options.hidden_dims) + (
+        1 if options.use_last_layer else 0
+    )
+    if (
+        not isinstance(streams, Sequence)
+        or isinstance(streams, (str, bytes))
+        or len(streams) != expected_streams
+    ):
+      got_streams = (
+          len(streams)
+          if isinstance(streams, Sequence)
+          and not isinstance(streams, (str, bytes))
+          else type(streams).__name__
+      )
+      raise ValueError(
+          f'AGP layer stream count mismatch: expected {expected_streams} '
+          f'(hidden_dims={options.hidden_dims}, '
+          f'use_last_layer={options.use_last_layer}), got {got_streams}.'
+      )
+    for i, (dims_one_out, dims_two_out) in enumerate(options.hidden_dims):
+      stream_i = streams[i]
+      if (
+          not isinstance(stream_i, Mapping)
+          or 'single' not in stream_i
+          or stream_i['single']['w'].shape[-1] != dims_one_out
+      ):
+        raise ValueError(
+            f'AGP hidden layer {i} one-electron stream layout mismatch '
+            f'(expected width {dims_one_out}).'
+        )
+      is_last_hidden = i == len(options.hidden_dims) - 1
+      if not is_last_hidden or options.use_last_layer:
+        if 'double_antiparallel' in stream_i or 'double' not in stream_i:
+          raise ValueError(
+              f'AGP hidden layer {i} two-electron stream key mismatch.'
+          )
+        dbl = stream_i['double']
+        if options.separate_spin_channels:
+          if (
+              not isinstance(dbl, Sequence)
+              or isinstance(dbl, (str, bytes))
+              or len(dbl) != 2
+              or any(d['w'].shape[-1] != dims_two_out for d in dbl)
+          ):
+            raise ValueError(
+                f'AGP hidden layer {i} separate-spin two-electron stream '
+                f'layout mismatch (expected 2 channels of width {dims_two_out}).'
+            )
+        elif not isinstance(dbl, Mapping) or dbl['w'].shape[-1] != dims_two_out:
+          raise ValueError(
+              f'AGP hidden layer {i} two-electron stream layout mismatch '
+              f'(expected width {dims_two_out}).'
+          )
+      elif use_two_electron_stream:
+        if options.separate_spin_channels:
+          if (
+              'double' in stream_i
+              or 'double_antiparallel' not in stream_i
+              or stream_i['double_antiparallel']['w'].shape[-1] != dims_two_out
+          ):
+            raise ValueError(
+                f'AGP final hidden layer {i} separate-spin two-electron '
+                f'stream layout mismatch (expected double_antiparallel width '
+                f'{dims_two_out}).'
+            )
+        else:
+          dbl = stream_i.get('double')
+          if (
+              'double_antiparallel' in stream_i
+              or not isinstance(dbl, Mapping)
+              or dbl['w'].shape[-1] != dims_two_out
+          ):
+            raise ValueError(
+                f'AGP final hidden layer {i} two-electron stream layout '
+                f'mismatch (expected width {dims_two_out}).'
+            )
+      else:
+        if 'double' in stream_i or 'double_antiparallel' in stream_i:
+          raise ValueError(
+              f'AGP final hidden layer {i} contains unexpected two-electron '
+              'stream parameters (check agp_use_two_electron_stream and '
+              'use_last_layer).'
+          )
+
+    saved_blocks = params['agp']
+    if (
+        not isinstance(saved_blocks, Sequence)
+        or isinstance(saved_blocks, (str, bytes))
+        or len(saved_blocks) != len(block_specs)
+    ):
+      got = (
+          len(saved_blocks)
+          if isinstance(saved_blocks, Sequence)
+          and not isinstance(saved_blocks, (str, bytes))
+          else type(saved_blocks).__name__
+      )
+      raise ValueError(
+          f'AGP block count mismatch: expected {len(block_specs)}, got {got}. '
+          'Check full_det, agp_pairing, and particle counts.'
+      )
+
+    if options.envelope.apply_type == envelopes.EnvelopeType.PRE_DETERMINANT:
+      saved_env = params.get('envelope')
+      if (
+          not isinstance(saved_env, Sequence)
+          or isinstance(saved_env, (str, bytes))
+          or len(saved_env) != len(active_channel_indices)
+      ):
+        raise ValueError(
+            'AGP envelope layout mismatch: expected '
+            f'{len(active_channel_indices)} channel blocks.'
+        )
+
+    expected_gem_out = num_dets_total * complex_mult
+    for spec, block in zip(block_specs, saved_blocks, strict=True):
+      if not isinstance(block, Mapping):
+        raise ValueError('Each AGP block entry in params["agp"] must be a mapping.')
+      na = len(spec['active_a'])
+      nb = len(spec['active_b'])
+      expected_pairs = na * nb if spec['has_geminal'] else 0
+      pairs = block.get('geminal', ())
+      if (
+          not isinstance(pairs, Sequence)
+          or isinstance(pairs, (str, bytes))
+          or len(pairs) != expected_pairs
+      ):
+        raise ValueError(
+            f'AGP geminal layout mismatch: expected {expected_pairs} pair '
+            f'blocks, got {len(pairs) if isinstance(pairs, Sequence) else pairs}.'
+        )
+      for pair in pairs:
+        if (
+            not isinstance(pair, Mapping)
+            or 'one' not in pair
+            or ('two' in pair) != use_two_electron_stream
+            or ('b' in pair['one']) != options.bias_orbitals
+            or pair['one']['w'].shape[-1] != expected_gem_out
+        ):
+          raise ValueError(
+              'AGP geminal parameter layout does not match the network '
+              '(check agp_use_two_electron_stream, determinants, '
+              'complex_output, and bias_orbitals).'
+          )
+        if use_two_electron_stream and (
+            'b' in pair['two']
+            or pair['two']['w'].shape[-1] != expected_gem_out
+        ):
+          raise ValueError(
+              'AGP two-electron geminal parameter layout does not match the '
+              'network.'
+          )
+      for name, count, excess in (
+          ('unpaired_a', na, spec['u_a']),
+          ('unpaired_b', nb, spec['u_b']),
+      ):
+        expected_unp = count if excess > 0 else 0
+        orbitals = block.get(name, ())
+        if (
+            not isinstance(orbitals, Sequence)
+            or isinstance(orbitals, (str, bytes))
+            or len(orbitals) != expected_unp
+        ):
+          raise ValueError(
+              f'AGP {name} layout mismatch: expected {expected_unp} channel '
+              f'blocks, got '
+              f'{len(orbitals) if isinstance(orbitals, Sequence) else orbitals}.'
+          )
+        expected_unp_out = excess * num_dets_total * complex_mult
+        for orb in orbitals:
+          if (
+              not isinstance(orb, Mapping)
+              or 'w' not in orb
+              or ('b' in orb) != options.bias_orbitals
+              or orb['w'].shape[-1] != expected_unp_out
+          ):
+            raise ValueError(
+                f'AGP {name} parameter layout does not match the network.'
+            )
+
+  def init(key: chex.PRNGKey) -> ParamTree:
+    """Initializes parameters for the AGP FermiNet ansatz."""
+    key, subkey = jax.random.split(key)
+    params = {}
+    layer_dims, params['layers'] = equivariant_layers_init(subkey)
+    if use_two_electron_stream:
+      dims_one_in, dims_two_in = layer_dims
+    else:
+      dims_one_in = layer_dims
+      dims_two_in = 0
+
+    natom = charges.shape[0]
+    if options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL:
+      output_dims = dims_one_in
+    elif options.envelope.apply_type == envelopes.EnvelopeType.PRE_DETERMINANT:
+      output_dims = env_output_dims
+    else:
+      raise ValueError('Unknown envelope type')
+    params['envelope'] = options.envelope.init(
+        natom=natom, output_dims=output_dims, ndim=options.ndim
+    )
+
+    if jastrow_init is not None:
+      params['jastrow'] = jastrow_init()
+
+    agp_blocks_params = []
+    for spec in block_specs:
+      b_params: dict[str, Any] = {}
+      if spec['has_geminal']:
+        geminal_params = []
+        for _ in spec['active_a']:
+          for _ in spec['active_b']:
+            pair_params = {}
+            key, subkey = jax.random.split(key)
+            pair_params['one'] = network_blocks.init_linear_layer(
+                subkey,
+                in_dim=dims_one_in,
+                out_dim=num_dets_total * complex_mult,
+                include_bias=options.bias_orbitals,
+            )
+            if use_two_electron_stream:
+              key, subkey = jax.random.split(key)
+              pair_params['two'] = network_blocks.init_linear_layer(
+                  subkey,
+                  in_dim=dims_two_in,
+                  out_dim=num_dets_total * complex_mult,
+                  include_bias=False,
+              )
+            geminal_params.append(pair_params)
+        b_params['geminal'] = geminal_params
+
+      if spec['u_a'] > 0:
+        unpaired_a = []
+        for _ in spec['active_a']:
+          key, subkey = jax.random.split(key)
+          unpaired_a.append(
+              network_blocks.init_linear_layer(
+                  subkey,
+                  in_dim=dims_one_in,
+                  out_dim=spec['u_a'] * num_dets_total * complex_mult,
+                  include_bias=options.bias_orbitals,
+              )
+          )
+        b_params['unpaired_a'] = unpaired_a
+
+      if spec['u_b'] > 0:
+        unpaired_b = []
+        for _ in spec['active_b']:
+          key, subkey = jax.random.split(key)
+          unpaired_b.append(
+              network_blocks.init_linear_layer(
+                  subkey,
+                  in_dim=dims_one_in,
+                  out_dim=spec['u_b'] * num_dets_total * complex_mult,
+                  include_bias=options.bias_orbitals,
+              )
+          )
+        b_params['unpaired_b'] = unpaired_b
+
+      agp_blocks_params.append(b_params)
+
+    params['agp'] = agp_blocks_params
+    return params
+
+  def apply(
+      params,
+      pos: jnp.ndarray,
+      spins: jnp.ndarray,
+      atoms: jnp.ndarray,
+      charges: jnp.ndarray,
+  ) -> Sequence[jnp.ndarray]:
+    """Evaluates AGP determinant matrices of shape (K, M_block, M_block)."""
+    _validate_agp_params(params)
+    ae, ee, r_ae, r_ee = construct_input_features(pos, atoms, ndim=options.ndim)
+    layer_out = equivariant_layers_apply(
+        params['layers'],
+        ae=ae,
+        r_ae=r_ae,
+        ee=ee,
+        r_ee=r_ee,
+        spins=spins,
+        charges=charges,
+    )
+    if use_two_electron_stream:
+      h_to_orbitals, h_two_full = layer_out
+    else:
+      h_to_orbitals = layer_out
+      h_two_full = None
+
+    if options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL:
+      envelope_factor = options.envelope.apply(
+          ae=ae, r_ae=r_ae, r_ee=r_ee, **params['envelope']
+      )
+      h_to_orbitals = envelope_factor * h_to_orbitals
+
+    h_one_all = jnp.split(
+        h_to_orbitals, network_blocks.array_partitions(nspins), axis=0
+    )
+
+    # Evaluate PRE_DETERMINANT envelopes once per active fermion channel.
+    env_by_channel: dict[int, Optional[jnp.ndarray]] = {}
+    if options.envelope.apply_type == envelopes.EnvelopeType.PRE_DETERMINANT:
+      ae_channels = jnp.split(ae, active_spin_partitions, axis=0)
+      r_ae_channels = jnp.split(r_ae, active_spin_partitions, axis=0)
+      r_ee_channels = jnp.split(r_ee, active_spin_partitions, axis=0)
+      for idx, c in enumerate(active_channel_indices):
+        env_c = options.envelope.apply(
+            ae=ae_channels[idx],
+            r_ae=r_ae_channels[idx],
+            r_ee=r_ee_channels[idx],
+            **params['envelope'][idx],
+        )
+        # make_null_envelope returns shape (1,); treat as identity without slicing.
+        if env_c.ndim == 1 and env_c.shape[0] == 1:
+          env_by_channel[c] = None
+        else:
+          env_by_channel[c] = env_c
+
+    def _slice_env(
+        c: int, start: int, end: int
+    ) -> Optional[jnp.ndarray]:
+      env_c = env_by_channel.get(c, None)
+      if env_c is None:
+        return None
+      return env_c[:, start:end]
+
+    agp_matrices = []
+    for spec, b_params in zip(block_specs, params['agp'], strict=True):
+      active_a = spec['active_a']
+      active_b = spec['active_b']
+      has_geminal = spec['has_geminal']
+      u_a = spec['u_a']
+      u_b = spec['u_b']
+      unp_env_start = num_dets_total if has_geminal else 0
+
+      geminal_block = None
+      if has_geminal:
+        pair_iter = iter(b_params['geminal'])
+        row_blocks = []
+        for c_a in active_a:
+          h1_a = h_one_all[c_a]  # (n_a, d1)
+          env_a_gem = _slice_env(c_a, 0, num_dets_total)
+          col_blocks = []
+          for c_b in active_b:
+            pair_p = next(pair_iter)
+            h1_b = h_one_all[c_b]  # (n_b, d1)
+            env_b_gem = _slice_env(c_b, 0, num_dets_total)
+
+            # One-electron stream geminal term: w_1 . (h^{L,a}_i * h^{L,b}_j) + g
+            h1_prod = h1_a[:, None, :] * h1_b[None, :, :]
+            core = network_blocks.linear_layer(h1_prod, **pair_p['one'])
+
+            # Optional two-electron stream geminal term (Lou et al. 2024
+            # Eq. (19)): w_2 . (h^{L,ab}_{ij} * h^{L,ba}_{ji}) [or raw h^{L,ab}].
+            if use_two_electron_stream:
+              assert h_two_full is not None
+              h2_ab = h_two_full[channel_slices[c_a], channel_slices[c_b], :]
+              if options.agp_two_electron_symmetric:
+                h2_ba = jnp.swapaxes(
+                    h_two_full[channel_slices[c_b], channel_slices[c_a], :],
+                    0,
+                    1,
+                )
+                h2_in = h2_ab * h2_ba
+              else:
+                h2_in = h2_ab
+              core = core + network_blocks.linear_layer(h2_in, **pair_p['two'])
+
+            if options.complex_output:
+              core = core[..., ::2] + 1.0j * core[..., 1::2]
+
+            if env_a_gem is not None:
+              core = core * env_a_gem[:, None, :]
+            if env_b_gem is not None:
+              core = core * env_b_gem[None, :, :]
+
+            # (n_a, n_b, K) -> (K, n_a, n_b)
+            col_blocks.append(jnp.transpose(core, (2, 0, 1)))
+          row_blocks.append(
+              col_blocks[0]
+              if len(col_blocks) == 1
+              else jnp.concatenate(col_blocks, axis=2)
+          )
+        geminal_block = (
+            row_blocks[0]
+            if len(row_blocks) == 1
+            else jnp.concatenate(row_blocks, axis=1)
+        )
+
+      if u_a > 0:
+        unp_a_blocks = []
+        for c_a, p_unp in zip(active_a, b_params['unpaired_a'], strict=True):
+          orb = network_blocks.linear_layer(h_one_all[c_a], **p_unp)
+          if options.complex_output:
+            orb = orb[..., ::2] + 1.0j * orb[..., 1::2]
+          env_a_unp = _slice_env(
+              c_a, unp_env_start, unp_env_start + u_a * num_dets_total
+          )
+          if env_a_unp is not None:
+            orb = orb * env_a_unp
+          # (n_a, K * u_a) -> (n_a, K, u_a) -> (K, n_a, u_a)
+          orb = jnp.reshape(orb, (nspins[c_a], num_dets_total, u_a))
+          unp_a_blocks.append(jnp.transpose(orb, (1, 0, 2)))
+        unp_a_mat = (
+            unp_a_blocks[0]
+            if len(unp_a_blocks) == 1
+            else jnp.concatenate(unp_a_blocks, axis=1)
+        )
+        block_mat = (
+            unp_a_mat
+            if geminal_block is None
+            else jnp.concatenate([geminal_block, unp_a_mat], axis=2)
+        )
+      elif u_b > 0:
+        unp_b_blocks = []
+        for c_b, p_unp in zip(active_b, b_params['unpaired_b'], strict=True):
+          orb = network_blocks.linear_layer(h_one_all[c_b], **p_unp)
+          if options.complex_output:
+            orb = orb[..., ::2] + 1.0j * orb[..., 1::2]
+          env_b_unp = _slice_env(
+              c_b, unp_env_start, unp_env_start + u_b * num_dets_total
+          )
+          if env_b_unp is not None:
+            orb = orb * env_b_unp
+          # (n_b, K * u_b) -> (n_b, K, u_b) -> (K, u_b, n_b)
+          orb = jnp.reshape(orb, (nspins[c_b], num_dets_total, u_b))
+          unp_b_blocks.append(jnp.transpose(orb, (1, 2, 0)))
+        unp_b_mat = (
+            unp_b_blocks[0]
+            if len(unp_b_blocks) == 1
+            else jnp.concatenate(unp_b_blocks, axis=2)
+        )
+        block_mat = (
+            unp_b_mat
+            if geminal_block is None
+            else jnp.concatenate([geminal_block, unp_b_mat], axis=1)
+        )
+      else:
+        assert geminal_block is not None
+        block_mat = geminal_block
+
+      agp_matrices.append(block_mat)
+
+    # Apply Jastrow factor scaled by total determinant dimension so that
+    # prod_b det(c * M_b) = c^{sum_b M_b} prod_b det(M_b) = exp(J) * Psi_AGP.
+    if jastrow_apply is not None:
+      jastrow = jnp.exp(
+          jastrow_apply(ee, params['jastrow'], nspins) / total_det_dim
+      )
+      agp_matrices = [mat * jastrow for mat in agp_matrices]
+
+    return agp_matrices
+
+  return init, apply
+
+
 ## Excited States  ##
 
 
@@ -1395,6 +2147,10 @@ def make_fermi_net(
     electron_nuclear_aux_dims: Tuple[int, ...] = tuple(),
     nuclear_embedding_dim: int = 0,
     schnet_electron_nuclear_convolutions: Tuple[int, ...] = tuple(),
+    agp: bool = False,
+    agp_use_two_electron_stream: bool = True,
+    agp_pairing: str = 'interlayer',
+    agp_two_electron_symmetric: bool = True,
 ) -> Network:
   """Creates functions for initializing parameters and evaluating ferminet.
 
@@ -1434,6 +2190,16 @@ def make_fermi_net(
       features. Used in electron-nuclear SchNet-style convolutions.
     schnet_electron_nuclear_convolutions: Dimension of embeddings used for
       electron-nuclear SchNet-style convolutions.
+    agp: If True, use the Antisymmetric Geminal Power (AGP / AGPs) FermiNet
+      determinant head (Lou et al., Phys. Rev. X 14, 021030, 2024;
+      arXiv:2604.24883, 2026) instead of Slater orbitals. Defaults to False.
+    agp_use_two_electron_stream: If True (and agp=True), include the layer-L
+      two-electron stream in the FermiNet geminal (Eq. (19) of Lou et al.,
+      2024).
+    agp_pairing: Channel pairing mode when agp=True ('interlayer' or
+      'intralayer').
+    agp_two_electron_symmetric: If True (and agp=True with two-electron stream),
+      symmetrize pair features as ``h_two[a, b] * h_two[b, a]^T``.
 
   Returns:
     Network object containing init, apply, orbitals, options, where init and
@@ -1481,20 +2247,62 @@ def make_fermi_net(
       nuclear_embedding_dim=nuclear_embedding_dim,
       schnet_electron_nuclear_convolutions=schnet_electron_nuclear_convolutions,
       use_last_layer=use_last_layer,
+      agp=agp,
+      agp_use_two_electron_stream=agp_use_two_electron_stream,
+      agp_pairing=agp_pairing,
+      agp_two_electron_symmetric=agp_two_electron_symmetric,
   )
 
   if options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL:
     if options.bias_orbitals:
       raise ValueError('Cannot bias orbitals w/STO envelope.')
 
-  equivariant_layers = make_fermi_net_layers(nspins, charges.shape[0], options)
-
-  orbitals_init, orbitals_apply = make_orbitals(
-      nspins=nspins,
-      charges=charges,
-      options=options,
-      equivariant_layers=equivariant_layers,
-  )
+  if options.agp:
+    agp_blocks = _resolve_agp_blocks(
+        nspins, options.full_det, options.agp_pairing
+    )
+    use_two_electron_stream = options.agp_use_two_electron_stream and any(
+        bool(a) and bool(b) for a, b in agp_blocks
+    )
+    if (
+        options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL
+        and use_two_electron_stream
+    ):
+      raise ValueError(
+          'PRE_ORBITAL envelopes are not supported with '
+          'agp_use_two_electron_stream=True; use a PRE_DETERMINANT envelope '
+          '(e.g. multiwave or isotropic) or set '
+          'agp_use_two_electron_stream=False.'
+      )
+    if use_two_electron_stream and (
+        not options.hidden_dims or options.hidden_dims[-1][1] <= 0
+    ):
+      raise ValueError(
+          'agp_use_two_electron_stream=True requires a positive two-electron '
+          f'hidden dimension in hidden_dims[-1], got {options.hidden_dims}.'
+      )
+    equivariant_layers = make_fermi_net_layers(
+        nspins,
+        charges.shape[0],
+        options,
+        return_two_electron=use_two_electron_stream,
+    )
+    orbitals_init, orbitals_apply = make_agp_orbitals(
+        nspins=nspins,
+        charges=charges,
+        options=options,
+        equivariant_layers=equivariant_layers,
+    )
+  else:
+    equivariant_layers = make_fermi_net_layers(
+        nspins, charges.shape[0], options
+    )
+    orbitals_init, orbitals_apply = make_orbitals(
+        nspins=nspins,
+        charges=charges,
+        options=options,
+        equivariant_layers=equivariant_layers,
+    )
 
   def init(key: chex.PRNGKey) -> ParamTree:
     key, subkey = jax.random.split(key, num=2)
