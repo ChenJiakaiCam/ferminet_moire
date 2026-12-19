@@ -96,6 +96,9 @@ def default() -> ml_collections.ConfigDict:
           # hbar^2 / (2 * (mass_e + mass_h) * a_M^2) for moire bilayer systems
           # when scale_by_moire_energy is True, and 1.0 otherwise.
           'energy_scale': None,
+          # Internal marker tracking the last automatically computed moire
+          # energy_scale so subsequent resolve() calls refresh stale values.
+          '_auto_energy_scale': None,
           # If true, scale the optimization objective in moire bilayer systems by
           # the characteristic moire kinetic energy scale
           # hbar^2 / (2 * (mass_e + mass_h) * a_M^2) when energy_scale is None.
@@ -174,6 +177,11 @@ def default() -> ml_collections.ConfigDict:
           # L_unit (True, matching arXiv:2406.11134 Table S4) or tiles the 1x1
           # primitive moire cell L_prim (False).
           'supercell_in_unit_cells': True,
+          # If true, enables single-layer anisotropic moire potential (three
+          # non-equilateral first-shell reciprocal vectors G_1, G_2, G_3) and a
+          # 2x2 symmetric positive-definite effective mass tensor on the active
+          # moire layer. Defaults to False for 100% backward compatibility.
+          'anisotropic': False,
           # number of spin up, spin-down electrons
           'electrons': tuple(),
           # Dimensionality.
@@ -356,8 +364,11 @@ def default() -> ml_collections.ConfigDict:
           'deterministic': False,  # Use a deterministic seed.
       },
       'pretrain': {
-          'method': 'hf',  # Currently only 'hf' is supported.
-          'iterations': 1000,  # Only used if method is 'hf'.
+          # Pretraining method: 'hf' (molecular PySCF Hartree-Fock), 'uhf'
+          # (2D periodic plane-wave Unrestricted Hartree-Fock for moire/bilayer
+          # and 2D PBC systems), or None to disable pretraining.
+          'method': 'hf',
+          'iterations': 1000,  # Used when method is 'hf' or 'uhf'.
           'basis': 'ccpvdz',  # Larger than STO-6G, but good for excited states
           # Fraction of SCF to use in pretraining MCMC. This enables pretraining
           # similar to the original FermiNet paper.
@@ -367,6 +378,17 @@ def default() -> ml_collections.ConfigDict:
           # 'random' is necessary for some systems, especially double
           # excitations.
           'excitation_type': 'ordered',
+          # 2D plane-wave UHF pretraining options (used when method == 'uhf'):
+          'lr': 3.0e-4,  # Adam learning rate during UHF orbital matching.
+          # Even 2D FFT grid size (int N or (N_1, N_2) tuple; None = auto from
+          # active moire reciprocal harmonics and supercell extents).
+          'grid_n': None,
+          'uhf_maxiter': 400,  # Max L-BFGS-B iterations for 2D plane-wave UHF.
+          'seed_mode': 'auto',  # 'auto', 'wigner', or 'bloch'.
+          'init_walkers_from_uhf': True,  # Sample initial walkers via UHF MCMC.
+          'init_walker_burn_in': 50,  # Periodic 2D MH burn-in sweeps for init.
+          'mcmc_steps': 10,  # Periodic 2D MCMC sweeps per UHF pretrain iteration.
+          'allow_subcell_ae_features': False,  # Guard 1x1-only ae on supercells.
       },
   })
 
@@ -391,6 +413,8 @@ def resolve(cfg):
   Raises:
     RuntimeError: If an atomic position is non-numeric.
   """
+  from ferminet.moire import geometry as moire_geometry  # pylint: disable=g-import-not-at-top
+  cfg = moire_geometry.prepare_moire_anisotropic_config(cfg)
   if 'set_molecule' in cfg.system and callable(cfg.system.set_molecule):
     cfg = cfg.system.set_molecule(cfg)
     with cfg.ignore_type():  # pyrefly: ignore[missing-attribute]
@@ -398,7 +422,7 @@ def resolve(cfg):
       # This makes the ConfigDict object serialisable.
       if callable(cfg.system.set_molecule):  # pyrefly: ignore[missing-attribute]
         cfg.system.set_molecule = cfg.system.set_molecule.__name__  # pyrefly: ignore[missing-attribute]
-  from ferminet.moire import geometry as moire_geometry  # pylint: disable=g-import-not-at-top
+  cfg = moire_geometry.apply_moire_anisotropic_config(cfg)
   cfg = moire_geometry.apply_moire_unit_cell_config(cfg)
   cfg = moire_geometry.apply_moire_energy_scale_config(cfg)
   cfg = cfg.copy_and_resolve_references()
