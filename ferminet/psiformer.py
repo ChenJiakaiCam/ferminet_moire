@@ -251,7 +251,22 @@ def make_psiformer_layers(
   Returns:
     Tuple of init, apply functions.
   """
-  del nspins, natoms  # Unused.
+  del natoms  # Unused.
+
+  if options.continuous_spin:
+    # Continuous layer-spin angles s_i in data.spins must NOT enter the
+    # spatial self-attention layers (otherwise Psi leaks out of span{e^{+-is}}).
+    # Supply static physical-spin tags derived from nspins instead.
+    if len(nspins) == 2:
+      static_phys_spins_np = np.concatenate(
+          [np.ones(nspins[0]), -np.ones(nspins[1])]
+      )
+    else:
+      static_phys_spins_np = np.concatenate(
+          [np.full(n, float(i)) for i, n in enumerate(nspins)]
+      )
+  else:
+    static_phys_spins_np = None
 
   # Attention network.
   attn_dim = options.num_heads * options.heads_dim
@@ -319,8 +334,14 @@ def make_psiformer_layers(
     )
 
     # For the Psiformer, the spin feature is required for correct permutation
-    # equivariance.
-    ae_features = jnp.concatenate((ae_features, spins[..., None]), axis=-1)
+    # equivariance. Under continuous_spin, use static physical-spin tags rather
+    # than the continuous layer-spin angle s_i.
+    spin_feat = (
+        jnp.asarray(static_phys_spins_np, dtype=ae_features.dtype)
+        if static_phys_spins_np is not None
+        else spins
+    )
+    ae_features = jnp.concatenate((ae_features, spin_feat[..., None]), axis=-1)
 
     features = ae_features  # Just 1-electron stream for now.
 
@@ -345,6 +366,9 @@ def make_fermi_net(
     jastrow: Union[str, jastrows.JastrowType] = jastrows.JastrowType.SIMPLE_EE,
     jastrow_kwargs: Optional[Mapping[str, Any]] = None,
     complex_output: bool = False,
+    continuous_spin: bool = False,
+    com_momentum: Optional[jnp.ndarray] = None,
+    com_shifts: Optional[jnp.ndarray] = None,
     bias_orbitals: bool = False,
     rescale_inputs: bool = False,
     # Psiformer-specific kwargs below.
@@ -413,6 +437,9 @@ def make_fermi_net(
       jastrow=jastrow,
       jastrow_kwargs=jastrow_kwargs,
       complex_output=complex_output,
+      continuous_spin=continuous_spin,
+      com_momentum=com_momentum,
+      com_shifts=com_shifts,
       bias_orbitals=bias_orbitals,
       full_det=True,  # Required for Psiformer.
       rescale_inputs=rescale_inputs,
@@ -423,6 +450,12 @@ def make_fermi_net(
       use_layer_norm=use_layer_norm,
       tf32=tf32,
   )
+
+  if options.continuous_spin and not options.complex_output:
+    raise ValueError(
+        'continuous_spin=True requires complex_output=True.'
+    )
+  com_sym = networks._validate_com_symmetrization_options(options)  # pylint: disable=protected-access
 
   psiformer_layers = make_psiformer_layers(nspins, charges.shape[0], options)
 
@@ -435,6 +468,28 @@ def make_fermi_net(
 
   def network_init(key: chex.PRNGKey) -> networks.ParamTree:
     return orbitals_init(key)
+
+  def _single_network_apply(
+      params,
+      pos: jnp.ndarray,
+      spins: jnp.ndarray,
+      atoms: jnp.ndarray,
+      charges: jnp.ndarray,
+  ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    orbitals = orbitals_apply(params, pos, spins, atoms, charges)
+    if options.states:
+      batch_logdet_matmul = jax.vmap(network_blocks.logdet_matmul, in_axes=0)
+      orbitals = [
+          jnp.reshape(orbital, (options.states, -1) + orbital.shape[1:])
+          for orbital in orbitals
+      ]
+      result = batch_logdet_matmul(orbitals)
+    else:
+      result = network_blocks.logdet_matmul(orbitals)
+    if 'state_scale' in params:
+      # only used at inference time for excited states
+      result = result[0], result[1] + params['state_scale']
+    return result
 
   def network_apply(
       params,
@@ -456,20 +511,18 @@ def make_fermi_net(
       Output of antisymmetric neural network in log space, i.e. a tuple of sign
       of and log absolute value of the network evaluated at x.
     """
-    orbitals = orbitals_apply(params, pos, spins, atoms, charges)
-    if options.states:
-      batch_logdet_matmul = jax.vmap(network_blocks.logdet_matmul, in_axes=0)
-      orbitals = [
-          jnp.reshape(orbital, (options.states, -1) + orbital.shape[1:])
-          for orbital in orbitals
-      ]
-      result = batch_logdet_matmul(orbitals)
-    else:
-      result = network_blocks.logdet_matmul(orbitals)
-    if 'state_scale' in params:
-      # only used at inference time for excited states
-      result = result[0], result[1] + params['state_scale']
-    return result
+    if com_sym is None:
+      return _single_network_apply(params, pos, spins, atoms, charges)
+    kp_np, shifts_np = com_sym
+    return networks.apply_com_symmetrization(
+        lambda shifted_pos: _single_network_apply(
+            params, shifted_pos, spins, atoms, charges
+        ),
+        pos,
+        com_momentum=kp_np,
+        com_shifts=shifts_np,
+        ndim=options.ndim,
+    )
 
   return networks.Network(
       options=options,

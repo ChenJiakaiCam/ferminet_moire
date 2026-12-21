@@ -202,3 +202,118 @@ def make_kpoints(
   k_norms = jnp.linalg.norm(kpoints, axis=1)
 
   return kpoints[k_norms <= k_norms[min_kpoints - 1] * dk]
+
+
+def make_complex_plane_wave_envelope(
+    kpoints: Union[np.ndarray, jnp.ndarray],
+    trainable: bool = True,
+    init_mode: str = 'closed_shell',
+) -> envelopes.Envelope:
+  """Returns a complex plane-wave PRE_DETERMINANT envelope for periodic systems.
+
+  Implements the plane-wave envelopes described in Li et al.
+  (arXiv:2503.11756, SI Sec. III):
+    - Fixed closed-shell plane waves (``trainable=False``):
+        ``envelope_j(r) = exp(i k_{j mod nk} . r)``
+      (used for integer fillings, zero trainable envelope parameters).
+    - Trainable complex linear combination (``trainable=True``):
+        ``envelope_j(r) = sum_{m=0}^{nk-1} (pi_real[m, j] + i * pi_imag[m, j])
+                          * exp(i k_m . r)``
+      (used for fractional fillings over all mBZ k-points, with real parameter
+      arrays ``pi_real, pi_imag`` so KFAC and optax optimize cleanly).
+
+  When ``ae`` contains multiple atoms, the envelope sums over the atom axis
+  (matching ``make_multiwave_envelope``; for continuum moire models there is a
+  single ghost atom at the origin so ``ae[:, 0, :] == r``).
+
+  Args:
+    kpoints: Reciprocal wavevectors of shape ``(nk, ndim)`` in ``Bohr^-1``.
+    trainable: If True (default), learn complex weights ``pi_real + i pi_imag``.
+      If False, apply fixed ``exp(i k_{j mod nk} . r)`` with empty params ``{}``.
+    init_mode: Initialization when ``trainable=True``:
+      - ``'closed_shell'`` (default): ``pi_real[j % nk, j] = 1.0``,
+        ``pi_imag = 0.0`` (starts exactly as ``exp(i k_{j mod nk} . r)``).
+      - ``'mixed'``: ``'closed_shell'`` plus deterministic complex mixing
+        across all ``nk`` mBZ wavevectors (scale ``0.25 / sqrt(nk)``). Ensures
+        every center-of-mass momentum sector has ``O(1)`` initial amplitude
+        even when spatial features use primitive-lattice periodicity.
+      - ``'constant'``: ``pi_real[0, :] = 1.0``, ``pi_imag = 0.0`` (starts as
+        ``exp(i k_0 . r)``, which is ``1`` when ``k_0 = 0``).
+
+  Returns:
+    ``envelopes.Envelope`` with ``EnvelopeType.PRE_DETERMINANT``.
+  """
+  kpts_np = np.asarray(kpoints, dtype=np.float64)
+  if kpts_np.ndim != 2 or kpts_np.shape[0] == 0:
+    raise ValueError(
+        f'kpoints must have shape (nk, ndim) with nk >= 1, got {kpts_np.shape}.'
+    )
+  nk = kpts_np.shape[0]
+  init_key = init_mode.strip().lower()
+  if init_key not in ('closed_shell', 'mixed', 'constant'):
+    raise ValueError(
+        f"init_mode must be 'closed_shell', 'mixed', or 'constant', got "
+        f'{init_mode!r}.'
+    )
+
+  def init(
+      natom: int, output_dims: Sequence[int], ndim: int = 2
+  ) -> Sequence[Mapping[str, jnp.ndarray]]:
+    del natom
+    if kpts_np.shape[1] != ndim:
+      raise ValueError(
+          f'kpoints ndim ({kpts_np.shape[1]}) does not match ndim ({ndim}).'
+      )
+    if not trainable:
+      return [{} for _ in output_dims]
+    params = []
+    for ch_idx, output_dim in enumerate(output_dims):
+      pi_real = jnp.zeros((nk, output_dim))
+      pi_imag = jnp.zeros((nk, output_dim))
+      if init_key in ('closed_shell', 'mixed'):
+        col_indices = jnp.arange(output_dim, dtype=jnp.int32)
+        row_indices = col_indices % nk
+        pi_real = pi_real.at[row_indices, col_indices].set(1.0)
+        if init_key == 'mixed':
+          rng = np.random.default_rng(1597463007 + 9973 * ch_idx)
+          scale = 0.25 / np.sqrt(float(nk))
+          pi_real = pi_real + jnp.asarray(
+              rng.normal(scale=scale, size=(nk, output_dim)),
+              dtype=pi_real.dtype,
+          )
+          pi_imag = pi_imag + jnp.asarray(
+              rng.normal(scale=scale, size=(nk, output_dim)),
+              dtype=pi_imag.dtype,
+          )
+      else:
+        pi_real = pi_real.at[0, :].set(1.0)
+      params.append({'pi_real': pi_real, 'pi_imag': pi_imag})
+    return params
+
+  def apply(
+      *,
+      ae: jnp.ndarray,
+      r_ae: jnp.ndarray,
+      r_ee: jnp.ndarray,
+      **kwargs: jnp.ndarray,
+  ) -> jnp.ndarray:
+    del r_ae, r_ee
+    kpts = jnp.asarray(kpts_np, dtype=ae.dtype)
+    phase_coords = ae @ kpts.T  # (n_ch, natom, nk)
+    cos_p = jnp.cos(phase_coords)
+    sin_p = jnp.sin(phase_coords)
+    if not trainable:
+      # Returns (n_ch, nk); caller broadcasts/tiles if output_dim is a multiple
+      # of nk (or exact match when nk == output_dim).
+      return jnp.sum(cos_p, axis=1) + 1.0j * jnp.sum(sin_p, axis=1)
+    if 'pi_real' not in kwargs or 'pi_imag' not in kwargs:
+      raise KeyError(
+          "Missing complex plane-wave envelope parameters 'pi_real'/'pi_imag'."
+      )
+    pi_real = kwargs['pi_real']
+    pi_imag = kwargs['pi_imag']
+    env_re = cos_p @ pi_real - sin_p @ pi_imag
+    env_im = sin_p @ pi_real + cos_p @ pi_imag
+    return jnp.sum(env_re, axis=1) + 1.0j * jnp.sum(env_im, axis=1)
+
+  return envelopes.Envelope(envelopes.EnvelopeType.PRE_DETERMINANT, init, apply)

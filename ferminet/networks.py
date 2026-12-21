@@ -14,7 +14,7 @@
 
 """Implementation of Fermionic Neural Network in JAX."""
 import enum
-from typing import Any, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
 
 import attr
 import chex
@@ -23,6 +23,7 @@ from ferminet import jastrows
 from ferminet import network_blocks
 import jax
 import jax.numpy as jnp
+import numpy as np
 from typing_extensions import Protocol
 
 
@@ -277,6 +278,20 @@ class BaseNetworkOptions:
       one- and two-electron layers.
     jastrow: Type of Jastrow factor if used, or 'none' if no Jastrow factor.
     complex_output: If true, the network outputs complex numbers.
+    continuous_spin: If true, represent a two-component dynamical layer
+      pseudospin via the continuous-spin spinor ansatz (Li et al.
+      arXiv:2503.11756; Melton & Mitas PRE 96, 043305, 2017):
+      ``phi_k(r_i, s_i; r_{!=i}) = phi_k^b(r_i; r_{!=i}) exp(+i s_i)
+      + phi_k^t(r_i; r_{!=i}) exp(-i s_i)`` with ``s_i = data.spins[i] in
+      [0, 2 pi)``. Spatial orbitals ``phi^{b/t}`` do not depend on ``s``,
+      keeping the wavefunction strictly inside the exact physical spinor
+      Hilbert space. Requires ``complex_output=True``. Defaults to False.
+    com_momentum: Optional center-of-mass crystal momentum ``k_p`` of shape
+      ``(ndim,)`` in ``Bohr^-1`` for translation-symmetrized wavefunctions
+      (Li et al., arXiv:2503.11756 Eq. (9)). Must be paired with ``com_shifts``.
+    com_shifts: Optional array of primitive lattice shifts ``l`` inside the
+      simulation supercell, shape ``(n_shifts, ndim)`` in Bohr, used with
+      ``com_momentum`` to project onto the ``k_p`` momentum sector.
   """
 
   ndim: int = 3
@@ -298,6 +313,9 @@ class BaseNetworkOptions:
   jastrow: jastrows.JastrowType = jastrows.JastrowType.NONE
   jastrow_kwargs: Optional[Mapping[str, Any]] = None
   complex_output: bool = False
+  continuous_spin: bool = False
+  com_momentum: Optional[jnp.ndarray] = None
+  com_shifts: Optional[jnp.ndarray] = None
 
 
 @attr.s(auto_attribs=True, kw_only=True)
@@ -1158,6 +1176,11 @@ def make_orbitals(
       interaction part of the network.
   """
 
+  if options.continuous_spin and not options.complex_output:
+    raise ValueError(
+        'continuous_spin=True requires complex_output=True.'
+    )
+
   equivariant_layers_init, equivariant_layers_apply = equivariant_layers
 
   # Optional Jastrow factor.
@@ -1182,6 +1205,7 @@ def make_orbitals(
 
     # How many spin-orbitals do we need to create per spin channel?
     nspin_orbitals = []
+    nspin_envelope_dims = []
     num_states = max(options.states, 1)
     for nspin in active_spin_channels:
       if options.full_det:
@@ -1191,8 +1215,11 @@ def make_orbitals(
         # Spin-factored block-diagonal determinant. Need nspin orbitals per
         # electron per determinant.
         norbitals = nspin * options.determinants * num_states
+      nspin_envelope_dims.append(norbitals)
       if options.complex_output:
         norbitals *= 2  # one output is real, one is imaginary
+      if options.continuous_spin:
+        norbitals *= 2  # bottom-layer and top-layer spinor components
       nspin_orbitals.append(norbitals)
 
     # create envelope params
@@ -1201,11 +1228,9 @@ def make_orbitals(
       # Applied to output from final layer of 1e stream.
       output_dims = dims_orbital_in
     elif options.envelope.apply_type == envelopes.EnvelopeType.PRE_DETERMINANT:
-      # Applied to orbitals.
-      if options.complex_output:
-        output_dims = [nspin_orbital // 2 for nspin_orbital in nspin_orbitals]
-      else:
-        output_dims = nspin_orbitals
+      # Applied to orbitals (shared across bottom/top spinor components,
+      # matching Li et al. arXiv:2503.11756 SI Eq. (7)).
+      output_dims = nspin_envelope_dims
     else:
       raise ValueError('Unknown envelope type')
     params['envelope'] = options.envelope.init(
@@ -1290,18 +1315,42 @@ def make_orbitals(
           orbital[..., ::2] + 1.0j * orbital[..., 1::2] for orbital in orbitals
       ]
 
+    if options.continuous_spin:
+      # Combine bottom- and top-layer spatial orbitals with continuous spin
+      # basis functions exp(+i s_i) and exp(-i s_i). Spatial orbitals do not
+      # depend on s, keeping Psi strictly in the physical spinor subspace.
+      spins_channels = jnp.split(spins, active_spin_partitions, axis=0)
+      spinor_orbitals = []
+      for orbital, s_ch in zip(orbitals, spins_channels):
+        orbital_b, orbital_t = jnp.split(orbital, 2, axis=-1)
+        exp_pos = jnp.cos(s_ch) + 1.0j * jnp.sin(s_ch)
+        exp_neg = jnp.cos(s_ch) - 1.0j * jnp.sin(s_ch)
+        spinor_orbitals.append(
+            orbital_b * exp_pos[:, None] + orbital_t * exp_neg[:, None]
+        )
+      orbitals = spinor_orbitals
+
     # Apply envelopes if required.
     if options.envelope.apply_type == envelopes.EnvelopeType.PRE_DETERMINANT:
       ae_channels = jnp.split(ae, active_spin_partitions, axis=0)
       r_ae_channels = jnp.split(r_ae, active_spin_partitions, axis=0)
       r_ee_channels = jnp.split(r_ee, active_spin_partitions, axis=0)
       for i in range(len(active_spin_channels)):
-        orbitals[i] = orbitals[i] * options.envelope.apply(
+        env_factor = options.envelope.apply(
             ae=ae_channels[i],
             r_ae=r_ae_channels[i],
             r_ee=r_ee_channels[i],
             **params['envelope'][i],
         )
+        if (
+            not params['envelope'][i]
+            and env_factor.ndim == 2
+            and env_factor.shape[-1] != 1
+            and env_factor.shape[-1] != orbitals[i].shape[-1]
+        ):
+          col_idx = jnp.arange(orbitals[i].shape[-1]) % env_factor.shape[-1]
+          env_factor = env_factor[:, col_idx]
+        orbitals[i] = orbitals[i] * env_factor
 
     # Reshape into matrices.
     shapes = [
@@ -2123,6 +2172,83 @@ def make_total_ansatz(signed_network: FermiNetLike,
 ## FermiNet ##
 
 
+def _validate_com_symmetrization_options(
+    options: BaseNetworkOptions,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+  """Validates optional center-of-mass momentum symmetrization settings."""
+  has_mom = options.com_momentum is not None
+  has_shifts = options.com_shifts is not None
+  if not has_mom and not has_shifts:
+    return None
+  if has_mom != has_shifts:
+    raise ValueError(
+        'com_momentum and com_shifts must either both be set or both be None.'
+    )
+  if not options.complex_output:
+    raise ValueError(
+        'Center-of-mass momentum symmetrization (com_momentum/com_shifts) '
+        'requires complex_output=True.'
+    )
+  if options.states:
+    raise ValueError(
+        'Center-of-mass momentum symmetrization is not supported with '
+        'excited states (states > 0).'
+    )
+  kp = np.asarray(options.com_momentum, dtype=np.float64)
+  shifts = np.asarray(options.com_shifts, dtype=np.float64)
+  if kp.shape != (options.ndim,) or not np.all(np.isfinite(kp)):
+    raise ValueError(
+        f'com_momentum must have finite shape ({options.ndim},), got {kp.shape}.'
+    )
+  if (
+      shifts.ndim != 2
+      or shifts.shape[0] == 0
+      or shifts.shape[1] != options.ndim
+      or not np.all(np.isfinite(shifts))
+  ):
+    raise ValueError(
+        f'com_shifts must have finite shape (n_shifts, {options.ndim}) with '
+        f'n_shifts >= 1, got {shifts.shape}.'
+    )
+  return kp, shifts
+
+
+def apply_com_symmetrization(
+    base_apply: Callable[
+        [jnp.ndarray], Tuple[jnp.ndarray, jnp.ndarray]
+    ],
+    pos: jnp.ndarray,
+    com_momentum: np.ndarray,
+    com_shifts: np.ndarray,
+    ndim: int,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+  """Projects ``Psi_Net`` onto center-of-mass momentum ``k_p`` (Li et al. Eq. (9)).
+
+  Evaluates:
+    ``Psi_{k_p}(r_1, ..., r_N, S) = sum_{l in com_shifts} exp(i k_p . l)
+                                    * Psi_Net(r_1 - l, ..., r_N - l, S)``
+  in stabilized real/imaginary log-sum-exp form compatible with ``folx`` and
+  reverse-mode AD.
+  """
+  r_dtype = pos.dtype
+  n_elec = pos.shape[0] // ndim
+  shifts_arr = jnp.asarray(com_shifts, dtype=r_dtype)
+  kp_arr = jnp.asarray(com_momentum, dtype=r_dtype)
+  pos_2d = jnp.reshape(pos, (1, n_elec, ndim))
+  pos_shifted = jnp.reshape(
+      pos_2d - shifts_arr[:, None, :], (shifts_arr.shape[0], -1)
+  )
+  phases, logabses = jax.vmap(base_apply, in_axes=0)(pos_shifted)
+  max_log = jax.lax.stop_gradient(jnp.max(logabses))
+  total_phase = phases + shifts_arr @ kp_arr
+  scaled = jnp.exp(logabses - max_log)
+  re_sum = jnp.sum(scaled * jnp.cos(total_phase))
+  im_sum = jnp.sum(scaled * jnp.sin(total_phase))
+  out_phase = jnp.arctan2(im_sum, re_sum)
+  out_logabs = 0.5 * jnp.log(re_sum ** 2 + im_sum ** 2) + max_log
+  return out_phase, out_logabs
+
+
 def make_fermi_net(
     nspins: Tuple[int, int],
     charges: jnp.ndarray,
@@ -2136,6 +2262,9 @@ def make_fermi_net(
     jastrow: Union[str, jastrows.JastrowType] = jastrows.JastrowType.NONE,
     jastrow_kwargs: Optional[Mapping[str, Any]] = None,
     complex_output: bool = False,
+    continuous_spin: bool = False,
+    com_momentum: Optional[jnp.ndarray] = None,
+    com_shifts: Optional[jnp.ndarray] = None,
     bias_orbitals: bool = False,
     full_det: bool = True,
     rescale_inputs: bool = False,
@@ -2238,6 +2367,9 @@ def make_fermi_net(
       jastrow=jastrow,
       jastrow_kwargs=jastrow_kwargs,
       complex_output=complex_output,
+      continuous_spin=continuous_spin,
+      com_momentum=com_momentum,
+      com_shifts=com_shifts,
       bias_orbitals=bias_orbitals,
       full_det=full_det,
       hidden_dims=hidden_dims,
@@ -2252,6 +2384,16 @@ def make_fermi_net(
       agp_pairing=agp_pairing,
       agp_two_electron_symmetric=agp_two_electron_symmetric,
   )
+
+  if options.continuous_spin and not options.complex_output:
+    raise ValueError(
+        'continuous_spin=True requires complex_output=True.'
+    )
+  if options.continuous_spin and options.agp:
+    raise ValueError(
+        'continuous_spin=True is not supported together with agp=True.'
+    )
+  com_sym = _validate_com_symmetrization_options(options)
 
   if options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL:
     if options.bias_orbitals:
@@ -2308,6 +2450,28 @@ def make_fermi_net(
     key, subkey = jax.random.split(key, num=2)
     return orbitals_init(subkey)
 
+  def _single_apply(
+      params,
+      pos: jnp.ndarray,
+      spins: jnp.ndarray,
+      atoms: jnp.ndarray,
+      charges: jnp.ndarray,
+  ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    orbitals = orbitals_apply(params, pos, spins, atoms, charges)
+    if options.states:
+      batch_logdet_matmul = jax.vmap(network_blocks.logdet_matmul, in_axes=0)
+      orbitals = [
+          jnp.reshape(orbital, (options.states, -1) + orbital.shape[1:])
+          for orbital in orbitals
+      ]
+      result = batch_logdet_matmul(orbitals)
+    else:
+      result = network_blocks.logdet_matmul(orbitals)
+    if 'state_scale' in params:
+      # only used at inference time for excited states
+      result = result[0], result[1] + params['state_scale']
+    return result
+
   def apply(
       params,
       pos: jnp.ndarray,
@@ -2328,21 +2492,18 @@ def make_fermi_net(
       Output of antisymmetric neural network in log space, i.e. a tuple of sign
       of and log absolute of the network evaluated at x.
     """
-
-    orbitals = orbitals_apply(params, pos, spins, atoms, charges)
-    if options.states:
-      batch_logdet_matmul = jax.vmap(network_blocks.logdet_matmul, in_axes=0)
-      orbitals = [
-          jnp.reshape(orbital, (options.states, -1) + orbital.shape[1:])
-          for orbital in orbitals
-      ]
-      result = batch_logdet_matmul(orbitals)
-    else:
-      result = network_blocks.logdet_matmul(orbitals)
-    if 'state_scale' in params:
-      # only used at inference time for excited states
-      result = result[0], result[1] + params['state_scale']
-    return result
+    if com_sym is None:
+      return _single_apply(params, pos, spins, atoms, charges)
+    kp_np, shifts_np = com_sym
+    return apply_com_symmetrization(
+        lambda shifted_pos: _single_apply(
+            params, shifted_pos, spins, atoms, charges
+        ),
+        pos,
+        com_momentum=kp_np,
+        com_shifts=shifts_np,
+        ndim=options.ndim,
+    )
 
   return Network(
       options=options, init=init, apply=apply, orbitals=orbitals_apply  # pyrefly: ignore[bad-argument-type]

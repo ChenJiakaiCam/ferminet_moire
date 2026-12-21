@@ -518,13 +518,95 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       cfg.network.network_type == 'ferminet'
       and bool(cfg.network.ferminet.get('agp', False))
   )
+  use_continuous_spin = bool(cfg.network.get('continuous_spin', False))
   wants_pretrain = (
       bool(cfg.pretrain.method)
       and str(cfg.pretrain.method).lower() != 'none'
       and (cfg.pretrain.iterations or 0) > 0
   )
 
-  if not is_agp_network and cfg.pretrain.method == 'hf' and cfg.pretrain.iterations > 0:
+  if use_continuous_spin:
+    if not cfg.network.get('complex', False):
+      raise ValueError(
+          'cfg.network.continuous_spin=True requires cfg.network.complex=True.'
+      )
+    if is_agp_network:
+      raise ValueError(
+          'cfg.network.continuous_spin=True is not supported together with '
+          'cfg.network.ferminet.agp=True.'
+      )
+    if wants_pretrain:
+      raise ValueError(
+          'Hartree-Fock / UHF pretraining is not supported with '
+          'cfg.network.continuous_spin=True. Set cfg.pretrain.method = None '
+          'and cfg.pretrain.iterations = 0.'
+      )
+    if cfg.optim.objective == 'wqmc':
+      raise ValueError(
+          "cfg.optim.objective='wqmc' is not supported with "
+          "cfg.network.continuous_spin=True; use cfg.optim.objective='vmc'."
+      )
+    if cfg.observables.get('s2', False):
+      raise ValueError(
+          'cfg.observables.s2=True is not compatible with '
+          'cfg.network.continuous_spin=True because data.spins stores '
+          'continuous layer-pseudospin angles rather than discrete physical '
+          'spins.'
+      )
+    if cfg.optim.get('spin_energy', 0.0) > 0.0:
+      raise ValueError(
+          'cfg.optim.spin_energy > 0 is not compatible with '
+          'cfg.network.continuous_spin=True.'
+      )
+    if cfg.system.get('states', 0):
+      raise ValueError(
+          'Excited states (cfg.system.states > 0) are not yet supported with '
+          'cfg.network.continuous_spin=True.'
+      )
+    if (
+        cfg.mcmc.get('scale_by_nuclear_distance', False)
+        and cfg.system.get('lattice') is not None
+    ):
+      raise ValueError(
+          'cfg.mcmc.scale_by_nuclear_distance=True is not supported with '
+          'periodic cfg.network.continuous_spin=True because cell wrapping '
+          'violates detailed balance for nuclear-distance-scaled proposals.'
+      )
+    if (
+        isinstance(cfg.mcmc.steps, bool)
+        or not isinstance(cfg.mcmc.steps, (int, np.integer))
+        or int(cfg.mcmc.steps) < 1
+    ):
+      raise ValueError(
+          'cfg.mcmc.steps must be a positive integer (>= 1) when '
+          f'cfg.network.continuous_spin=True, got {cfg.mcmc.steps!r}.'
+      )
+    if (
+        cfg.mcmc.move_width is None
+        or not np.isfinite(float(cfg.mcmc.move_width))
+        or float(cfg.mcmc.move_width) <= 0.0
+    ):
+      raise ValueError(
+          'cfg.mcmc.move_width must be finite and positive when '
+          f'cfg.network.continuous_spin=True, got {cfg.mcmc.move_width!r}.'
+      )
+    raw_spin_w = cfg.mcmc.get('spin_move_width', 0.5)
+    if (
+        raw_spin_w is None
+        or not np.isfinite(float(raw_spin_w))
+        or float(raw_spin_w) <= 0.0
+    ):
+      raise ValueError(
+          'cfg.mcmc.spin_move_width must be finite and positive when '
+          f'cfg.network.continuous_spin=True, got {raw_spin_w!r}.'
+      )
+
+  if (
+      not is_agp_network
+      and not use_continuous_spin
+      and cfg.pretrain.method == 'hf'
+      and cfg.pretrain.iterations > 0
+  ):
     hartree_fock = pretrain.get_hf(
         pyscf_mol=cfg.system.get('pyscf_mol'),
         molecule=cfg.system.molecule,
@@ -583,6 +665,8 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
     envelope = envelopes.make_isotropic_envelope()
 
   use_complex = cfg.network.get('complex', False)
+  com_momentum = cfg.network.get('com_momentum', None)
+  com_shifts = cfg.network.get('com_shifts', None)
   if cfg.network.network_type == 'ferminet':
     network = networks.make_fermi_net(
         nspins,
@@ -599,6 +683,9 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         full_det=cfg.network.full_det,
         rescale_inputs=cfg.network.get('rescale_inputs', False),
         complex_output=use_complex,
+        continuous_spin=use_continuous_spin,
+        com_momentum=com_momentum,
+        com_shifts=com_shifts,
         **cfg.network.ferminet,
     )
   elif cfg.network.network_type == 'psiformer':
@@ -616,7 +703,14 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         bias_orbitals=cfg.network.bias_orbitals,
         rescale_inputs=cfg.network.get('rescale_inputs', False),
         complex_output=use_complex,
+        continuous_spin=use_continuous_spin,
+        com_momentum=com_momentum,
+        com_shifts=com_shifts,
         **cfg.network.psiformer,
+    )
+  else:
+    raise ValueError(
+        f'Not a recognized network_type: {cfg.network.network_type!r}'
     )
   key, subkey = jax.random.split(key)
   params = network.init(subkey)  # pyrefly: ignore[unbound-name]
@@ -741,8 +835,18 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           cfg.system.electrons, batch_size=total_host_batch_size
       )
     else:
+      if use_continuous_spin:
+        # Split subkey BEFORE calling init_electrons so position and continuous
+        # spin-angle draws use completely disjoint PRNG streams (note:
+        # init_electrons calls jax.random.split(key) internally, where
+        # split(k)[1] == fold_in(k, 1)). When use_continuous_spin is False,
+        # subkey is passed unchanged for bit-for-bit backward compatibility.
+        pos_key, spin_key = jax.random.split(subkey)
+      else:
+        pos_key = subkey
+        spin_key = None
       pos, spins = init_electrons(
-          subkey,
+          pos_key,
           cfg.system.molecule,
           cfg.system.electrons,
           batch_size=total_host_batch_size,
@@ -751,6 +855,15 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           ndim=cfg.system.ndim,
           lattice=cfg.system.lattice,
       )
+      if use_continuous_spin:
+        # Uniform continuous layer-spin angles s_i in [0, 2 pi) (Li et al.,
+        # arXiv:2503.11756, Sec. IV.E).
+        spins = jax.random.uniform(
+            spin_key,
+            shape=(total_host_batch_size, sum(cfg.system.electrons)),
+            minval=0.0,
+            maxval=2.0 * jnp.pi,
+        )
 
     # If PBC, map electrons back to the simulation cell
     if cfg.system.lattice is not None:
@@ -787,6 +900,11 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
   pair_min_fraction = float(cfg.mcmc.get('pair_min_fraction', 2.0 / 3.0))
   n_e_mcmc, n_h_mcmc = mcmc._resolve_layer_counts(nspins, None)
   use_pair_mcmc = (pair_prob > 0.0) and (n_e_mcmc > 0) and (n_h_mcmc > 0)
+  if use_continuous_spin and use_pair_mcmc:
+    raise ValueError(
+        'cfg.network.continuous_spin=True cannot be combined with '
+        'cfg.mcmc.pair_prob > 0.'
+    )
   train_schema = ['step', 'energy', 'ewmean', 'ewvar', 'pmove']
   if use_pair_mcmc:
     train_schema += [
@@ -798,6 +916,14 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         'mean_num_pairs',
         'width_normal',
         'width_pair',
+    ]
+  elif use_continuous_spin:
+    train_schema += [
+        'pmove_pos',
+        'pmove_spin',
+        'pmove_joint',
+        'width_pos',
+        'width_spin',
     ]
 
   if cfg.system.states and is_host_zero:
@@ -825,6 +951,95 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
     if cfg.system.states and is_host_zero:
       dipole_matrix_file = open(
           os.path.join(ckpt_save_path, 'dipole_matrix.npy'), 'ab')
+  if cfg.observables.get('layer_pseudospin', False):
+    if not use_continuous_spin:
+      raise ValueError(
+          'cfg.observables.layer_pseudospin=True requires '
+          'cfg.network.continuous_spin=True.'
+      )
+    if cfg.system.get('states', 0):
+      raise ValueError(
+          'cfg.observables.layer_pseudospin=True is not supported with '
+          'excited states (cfg.system.states > 0).'
+      )
+    observable_fns['layer_pseudospin'] = observables.make_layer_pseudospin(
+        signed_network, nspins
+    )
+    observable_states['layer_pseudospin'] = None
+    train_schema += ['sigma_x', 'sigma_y', 'sigma_z']
+  moire_lat_for_chern = None
+  if (
+      cfg.system.get('make_local_energy_kwargs')
+      and 'moire_lattice' in cfg.system.make_local_energy_kwargs
+  ):
+    moire_lat_for_chern = cfg.system.make_local_energy_kwargs['moire_lattice']
+  raw_chern_pol = cfg.observables.get('chern_polarization', False)
+  if raw_chern_pol is None:
+    if (
+        moire_lat_for_chern is not None
+        and cfg.system.lattice is not None
+        and cfg.system.ndim == 2
+    ):
+      from ferminet.moire import tmd_homobilayer as _tmd_chern  # pylint: disable=g-import-not-at-top
+      use_chern_pol = _tmd_chern.is_chern_polarization_well_defined(
+          moire_lat_for_chern, cfg.system.lattice, nspins
+      )
+    else:
+      use_chern_pol = False
+  else:
+    use_chern_pol = bool(raw_chern_pol)
+
+  chern_channel_names = (
+      ('up', 'dn')
+      if len(nspins) <= 2
+      else tuple(f'ch{i}' for i in range(len(nspins)))
+  )
+  if use_chern_pol:
+    if cfg.system.lattice is None or cfg.system.ndim != 2:
+      raise ValueError(
+          'cfg.observables.chern_polarization=True requires a 2D periodic '
+          'cfg.system.lattice.'
+      )
+    if cfg.system.get('states', 0):
+      raise ValueError(
+          'cfg.observables.chern_polarization=True is not supported with '
+          'excited states (cfg.system.states > 0).'
+      )
+    if moire_lat_for_chern is not None:
+      from ferminet.moire import tmd_homobilayer as _tmd_chern  # pylint: disable=g-import-not-at-top
+      if not _tmd_chern.is_chern_polarization_well_defined(
+          moire_lat_for_chern, cfg.system.lattice, nspins
+      ):
+        trans_ok = _tmd_chern.chern_polarization_translation_allowed(
+            moire_lat_for_chern, cfg.system.lattice, nspins
+        )
+        logging.warning(
+            'cfg.observables.chern_polarization=True is enabled for nspins=%s '
+            'with fractional per-spin filling (N_alpha %% N_cell != 0). The '
+            'single-point Chern marker is only guaranteed to quantize for '
+            'integer per-spin fillings; per-channel primitive-translation '
+            'allowance for (Z1, Z2, Z12) is %s (channels with False vanish in '
+            'translation eigenstates unless translation symmetry is broken). '
+            'Always average complex z_* columns over equilibrated inference '
+            'steps before calling observables.chern_marker_from_polarizations.',
+            nspins,
+            trans_ok,
+        )
+    observable_fns['chern_polarization'] = observables.make_chern_polarization(
+        cfg.system.lattice, nspins
+    )
+    observable_states['chern_polarization'] = None
+    for ch_name in chern_channel_names:
+      train_schema.append(f'chern_arg_{ch_name}')
+    for ch_name in chern_channel_names:
+      train_schema += [
+          f'z_{ch_name}_g1_re',
+          f'z_{ch_name}_g1_im',
+          f'z_{ch_name}_g2_re',
+          f'z_{ch_name}_g2_im',
+          f'z_{ch_name}_g12_re',
+          f'z_{ch_name}_g12_im',
+      ]
   # Do this *before* creating density matrix function, as that is a special case
   observable_fns = observables.make_observable_fns(observable_fns)
 
@@ -959,6 +1174,12 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           cfg.network.make_feature_layer_kwargs['primitive_lattice'],
           dtype=np.float64,
       )
+  spin_move_prob = float(cfg.mcmc.get('spin_move_prob', 0.25))
+  raw_joint_move_prob = cfg.mcmc.get('joint_move_prob', None)
+  joint_move_prob = (
+      None if raw_joint_move_prob is None else float(raw_joint_move_prob)
+  )
+  spin_move_width = float(cfg.mcmc.get('spin_move_width', 0.5))
   mcmc_step = mcmc.make_mcmc_step(
       batch_network,
       device_batch_size,
@@ -973,7 +1194,10 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       pair_width_scale=pair_width_scale,
       pair_min_fraction=pair_min_fraction,
       pair_lattice=pair_lattice,
-      return_stats=use_pair_mcmc,
+      return_stats=(use_pair_mcmc or use_continuous_spin),
+      continuous_spin=use_continuous_spin,
+      spin_move_prob=spin_move_prob,
+      joint_move_prob=joint_move_prob,
   )
 
   # Construct loss and optimizer
@@ -1253,6 +1477,32 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         pair_moves_enabled=bool(np.asarray(w_init[-1]) > 0.5),
         adapt_pair_width=(not use_interwell_pair_hops),
     )
+    cspin_adapt_state = None
+    pmoves = None
+  elif use_continuous_spin:
+    if mcmc_width_ckpt is not None:
+      w_ckpt = jnp.asarray(mcmc_width_ckpt[0], dtype=jnp.float32)
+      if w_ckpt.ndim == 0:
+        w_init = mcmc.init_continuous_spin_mcmc_width(
+            float(w_ckpt), spin_move_width=spin_move_width
+        )
+      elif w_ckpt.shape[-1] == 2:
+        w_init = w_ckpt
+      else:
+        w_init = mcmc.init_continuous_spin_mcmc_width(
+            float(w_ckpt[0]), spin_move_width=spin_move_width
+        )
+    else:
+      w_init = mcmc.init_continuous_spin_mcmc_width(
+          cfg.mcmc.move_width, spin_move_width=spin_move_width
+      )
+    mcmc_width = kfac_jax.utils.replicate_all_local_devices(
+        w_init, axis_name=constants.PMAP_AXIS_NAME
+    )
+    cspin_adapt_state = mcmc.init_continuous_spin_adaptation_state(
+        cfg.mcmc.adapt_frequency
+    )
+    pair_adapt_state = None
     pmoves = None
   else:
     if mcmc_width_ckpt is not None:
@@ -1265,6 +1515,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       )
     pmoves = np.zeros(cfg.mcmc.adapt_frequency)
     pair_adapt_state = None
+    cspin_adapt_state = None
 
   if t_init == 0:
     logging.info('Burning in MCMC chain for %d steps', cfg.mcmc.burn_in)
@@ -1363,6 +1614,12 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         pair_map_reject_rate = mcmc_stats['pair_map_reject_rate'][0]
         pair_mh_reject_rate = mcmc_stats['pair_mh_reject_rate'][0]
         mean_num_pairs = mcmc_stats['mean_num_pairs'][0]
+      elif use_continuous_spin:
+        mcmc_stats = pmove
+        pmove = mcmc_stats['pmove'][0]
+        pmove_pos = mcmc_stats['pmove_pos'][0]
+        pmove_spin = mcmc_stats['pmove_spin'][0]
+        pmove_joint = mcmc_stats['pmove_joint'][0]
       else:
         mcmc_stats = None
         pmove = pmove[0]
@@ -1387,6 +1644,14 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
             pair_adapt_state,  # pyrefly: ignore[bad-argument-type]
             freeze_pair_schedule=(cfg.optim.optimizer == 'none'),
             adapt_pair_width=(not use_interwell_pair_hops),  # pyrefly: ignore[unbound-name]
+        )
+      elif use_continuous_spin:
+        mcmc_width, cspin_adapt_state = mcmc.update_continuous_spin_mcmc_widths(
+            t,
+            mcmc_width,
+            cfg.mcmc.adapt_frequency,
+            mcmc_stats,  # pyrefly: ignore[bad-argument-type]
+            cspin_adapt_state,  # pyrefly: ignore[bad-argument-type]
         )
       else:
         mcmc_width, pmoves = mcmc.update_mcmc_width(
@@ -1463,6 +1728,25 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           writer_kwargs['mean_num_pairs'] = np.asarray(mean_num_pairs)  # pyrefly: ignore[unbound-name]
           writer_kwargs['width_normal'] = width_normal_val
           writer_kwargs['width_pair'] = width_pair_val
+        elif use_continuous_spin:
+          width_pos_val = np.asarray(mcmc_width[0, 0])
+          width_spin_val = np.asarray(mcmc_width[0, 1])
+          logging_str += (
+              ', pmove_r=%0.2f, pmove_s=%0.2f, pmove_j=%0.2f, '
+              'width_r=%0.3f, width_s=%0.3f'
+          )
+          logging_args += (
+              pmove_pos,  # pyrefly: ignore[unbound-name]
+              pmove_spin,  # pyrefly: ignore[unbound-name]
+              pmove_joint,  # pyrefly: ignore[unbound-name]
+              width_pos_val,
+              width_spin_val,
+          )
+          writer_kwargs['pmove_pos'] = np.asarray(pmove_pos)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['pmove_spin'] = np.asarray(pmove_spin)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['pmove_joint'] = np.asarray(pmove_joint)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['width_pos'] = width_pos_val
+          writer_kwargs['width_spin'] = width_spin_val
         for key in observable_data:
           obs_data = observable_data[key]
           if cfg.system.states:
@@ -1477,6 +1761,26 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
             writer_kwargs[key] = obs_data
             logging_str += ', <S^2>=%03.4f'
             logging_args += obs_data,
+          elif key == 'layer_pseudospin':
+            writer_kwargs['sigma_x'] = obs_data[0]
+            writer_kwargs['sigma_y'] = obs_data[1]
+            writer_kwargs['sigma_z'] = obs_data[2]
+            logging_str += ', <sigma_z>=%03.4f'
+            logging_args += obs_data[2],
+          elif key == 'chern_polarization':
+            z_arr = np.asarray(obs_data, dtype=np.float64)
+            _, arg_over_pi = observables.chern_marker_from_polarizations(z_arr)
+            for ch_idx, ch_name in enumerate(chern_channel_names):
+              writer_kwargs[f'chern_arg_{ch_name}'] = arg_over_pi[ch_idx]
+              writer_kwargs[f'z_{ch_name}_g1_re'] = z_arr[ch_idx, 0]
+              writer_kwargs[f'z_{ch_name}_g1_im'] = z_arr[ch_idx, 1]
+              writer_kwargs[f'z_{ch_name}_g2_re'] = z_arr[ch_idx, 2]
+              writer_kwargs[f'z_{ch_name}_g2_im'] = z_arr[ch_idx, 3]
+              writer_kwargs[f'z_{ch_name}_g12_re'] = z_arr[ch_idx, 4]
+              writer_kwargs[f'z_{ch_name}_g12_im'] = z_arr[ch_idx, 5]
+              if ch_idx < len(nspins) and nspins[ch_idx] > 0:
+                logging_str += f', Arg(rho_{ch_name})/pi=%03.3f'
+                logging_args += arg_over_pi[ch_idx],
         logging.info(logging_str, *logging_args)
         writer.write(t, **writer_kwargs)  # pyrefly: ignore[missing-attribute]
 

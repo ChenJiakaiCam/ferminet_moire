@@ -722,6 +722,17 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
   le_kwargs = dict(cfg.system.get('make_local_energy_kwargs', {}))
   mcfg = cfg.system.get('moire') if 'moire' in cfg.system else None
   le_fn_name = str(cfg.system.get('make_local_energy_fn', ''))
+  if (
+      le_fn_name == 'ferminet.moire.spinor_hamiltonian.local_energy'
+      or bool(cfg.network.get('continuous_spin', False))
+  ):
+    raise NotImplementedError(
+        '2D real-orbital plane-wave UHF pretraining is not supported for '
+        '2x2 continuous-spin moire Hamiltonians '
+        '(ferminet.moire.spinor_hamiltonian.local_energy / '
+        'cfg.network.continuous_spin=True). Set cfg.pretrain.method = None '
+        'and cfg.pretrain.iterations = 0.'
+    )
   is_moire = (
       mcfg is not None
       or le_fn_name == 'ferminet.moire.hamiltonian.local_energy'

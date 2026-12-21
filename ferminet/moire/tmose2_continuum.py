@@ -867,3 +867,160 @@ def evaluate_layer_weights(
   )
   w_top = w_top.reshape(orig_shape)
   return w_top, 1.0 - w_top
+
+
+DEFAULT_Q_VALLEY_K_FRACTION: float = 0.5
+
+
+def falko_q_valley_momentum_shifts_bohr_inv(
+    model: TMoSe2ContinuumModel,
+    valley_index: int = 0,
+    *,
+    q_valley_k_fraction: float = DEFAULT_Q_VALLEY_K_FRACTION,
+    time_reversal_partner: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+  """Returns periodic-gauge ``(k_plus, k_minus)`` layer momentum shifts (Bohr^-1).
+
+  For a twisted and/or heterostrained homobilayer whose local interlayer
+  stacking shift is ``r_0(r) = J_phys r + u_tb(r)`` (so monolayer reciprocal
+  vectors ``G_j`` map to moire vectors ``g_j = J_phys^T G_j``), the top- and
+  bottom-layer Q-valley minima ``Q_{alpha, t/b}`` differ by
+  ``Delta Q_alpha = Q_{alpha, t} - Q_{alpha, b} = -J_phys^T Q_alpha``.
+
+  Writing ``Q_alpha = xi_Q K_alpha`` along ``Gamma-K_alpha`` with Ferreira Fig.
+  S1 reciprocal triad ``(G_1^F, G_2^F, G_3^F)`` -> ``(g_1^F, g_2^F, g_3^F)``:
+    - ``Q_1 = (xi_Q / 3) (G_1^F - G_2^F)``  (``ferreira_index == 1``)
+    - ``Q_2 = (xi_Q / 3) (G_2^F - G_3^F)``  (``ferreira_index == 2``)
+    - ``Q_3 = (xi_Q / 3) (G_3^F - G_1^F)``  (``ferreira_index == 3``)
+
+  In the strictly moire-periodic gauge where ``H_bt(r) = T_Q^*(r_0(r))`` (cf.
+  Magorrian et al., PRB 104, 125440 (2021), Eqs. (35)-(36) & (40)), the
+  layer-dependent kinetic momentum shifts in our ``(bottom, top)`` basis are
+  ``k_plus = q_b = -Delta Q_alpha / 2 = +(xi_Q / 6) (g_a^F - g_b^F)`` and
+  ``k_minus = q_t = +Delta Q_alpha / 2 = -(xi_Q / 6) (g_a^F - g_b^F)``,
+  handling arbitrary twist angle and heterostrain identically. For the
+  time-reversal partner ``-Q_alpha``, both shifts are negated.
+  """
+  from ferminet.moire import tmd_homobilayer  # pylint: disable=g-import-not-at-top
+
+  v_idx = tmd_homobilayer.require_strict_int(
+      valley_index, 'valley_index', min_value=0
+  )
+  if v_idx >= len(model.valleys):
+    raise ValueError(
+        f'valley_index={v_idx} out of range [0, {len(model.valleys)}).'
+    )
+  xi_q = float(q_valley_k_fraction)
+  if not math.isfinite(xi_q) or xi_q < 0.0:
+    raise ValueError(
+        f'q_valley_k_fraction must be finite and >= 0, got {q_valley_k_fraction!r}.'
+    )
+
+  # model.moire_gvectors_bohr_inv stores g_moire_triad = (g_2^F, g_3^F, g_1^F)
+  # matching phi_f = (phi[..., 2], phi[..., 0], phi[..., 1]) in build_tmose2_continuum_model.
+  g_triad = np.asarray(model.moire_gvectors_bohr_inv, dtype=np.float64)
+  g1_f, g2_f, g3_f = g_triad[2], g_triad[0], g_triad[1]
+  f_idx = int(model.valleys[v_idx].ferreira_index)
+  if f_idx == 1:
+    j_q = (xi_q / 3.0) * (g1_f - g2_f)
+  elif f_idx == 2:
+    j_q = (xi_q / 3.0) * (g2_f - g3_f)
+  elif f_idx == 3:
+    j_q = (xi_q / 3.0) * (g3_f - g1_f)
+  else:
+    raise ValueError(f'Unexpected ferreira_index={f_idx!r}; expected 1, 2, or 3.')
+
+  sgn = -1.0 if bool(time_reversal_partner) else 1.0
+  k_plus = (0.5 * sgn * j_q).astype(np.float64)
+  k_minus = (-0.5 * sgn * j_q).astype(np.float64)
+  return k_plus, k_minus
+
+
+def extract_falko_2x2_valley_grids_mev(
+    model: TMoSe2ContinuumModel,
+    valley_index: int = 0,
+    *,
+    subtract_reference_mean: bool = True,
+    reference_valley_index: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Returns relaxed Fal'ko 2x2 grids ``(H_bb, H_tt, T_bt)`` in meV.
+
+  Maps Ferreira & Fal'ko (arXiv:2103.06320v3, Eqs. S20-S21) from their
+  ``(top, bottom)`` basis to the ``(bottom, top)`` continuous-spin basis of
+  ``ferminet.moire.spinor_hamiltonian``:
+    - ``H_bb(r) = eps_common(r) + 0.5 * Delta_tot(r) - ref_shift``
+    - ``H_tt(r) = eps_common(r) - 0.5 * Delta_tot(r) - ref_shift``
+    - ``T_bt(r) = T_Q*(r)`` (complex conjugate of ``H_{top, bottom}``)
+
+  The lower local eigenvalue of ``[[H_bb, T_bt], [T_bt*, H_tt]]`` matches
+  ``valley.v_eff_mev - ref_shift`` identically at every grid point, and when
+  ``subtract_reference_mean=True`` all valleys share the same scalar shift
+  ``model.valleys[reference_valley_index].mean_energy_mev`` so relative
+  inter-valley offsets are preserved exactly.
+  """
+  from ferminet.moire import tmd_homobilayer  # pylint: disable=g-import-not-at-top
+
+  v_idx = tmd_homobilayer.require_strict_int(
+      valley_index, 'valley_index', min_value=0
+  )
+  ref_idx = tmd_homobilayer.require_strict_int(
+      reference_valley_index, 'reference_valley_index', min_value=0
+  )
+  if v_idx >= len(model.valleys):
+    raise ValueError(
+        f'valley_index={v_idx} out of range [0, {len(model.valleys)}).'
+    )
+  if ref_idx >= len(model.valleys):
+    raise ValueError(
+        f'reference_valley_index={ref_idx} out of range [0, {len(model.valleys)}).'
+    )
+
+  valley = model.valleys[v_idx]
+  gap_half = np.sqrt(
+      np.abs(valley.t_tunneling_mev) ** 2 + 0.25 * valley.delta_tot_mev**2
+  )
+  eps_common = valley.v_eff_mev + gap_half
+  ref_shift = (
+      float(model.valleys[ref_idx].mean_energy_mev)
+      if bool(subtract_reference_mean)
+      else 0.0
+  )
+  h_bb_mev = eps_common + 0.5 * valley.delta_tot_mev - ref_shift
+  h_tt_mev = eps_common - 0.5 * valley.delta_tot_mev - ref_shift
+  t_bt_mev = np.conj(valley.t_tunneling_mev)
+  return h_bb_mev, h_tt_mev, t_bt_mev
+
+
+def extract_falko_2x2_fourier_potential(
+    model: TMoSe2ContinuumModel,
+    valley_index: int = 0,
+    *,
+    fourier_cutoff: int = 12,
+    subtract_reference_mean: bool = True,
+    reference_valley_index: int = 0,
+    conjugate_tunneling: bool = False,
+    amp_tol_ha: float = 0.0,
+) -> dict:
+  """Extracts the 2D Fourier 2x2 potential table for a Fal'ko Q-valley.
+
+  Returns a dictionary directly consumable by
+  ``ferminet.moire.spinor_hamiltonian.local_energy(..., fourier_2x2_potentials=...)``.
+  """
+  from ferminet.moire import spinor_hamiltonian  # pylint: disable=g-import-not-at-top
+
+  h_bb_mev, h_tt_mev, t_bt_mev = extract_falko_2x2_valley_grids_mev(
+      model,
+      valley_index=valley_index,
+      subtract_reference_mean=subtract_reference_mean,
+      reference_valley_index=reference_valley_index,
+  )
+  pot = spinor_hamiltonian.extract_fourier_2x2_potential_from_grid(
+      h_bb_grid_ha=h_bb_mev / HARTREE_TO_MEV,
+      h_tt_grid_ha=h_tt_mev / HARTREE_TO_MEV,
+      t_bt_grid_ha=t_bt_mev / HARTREE_TO_MEV,
+      primitive_lattice_bohr=model.primitive_lattice_bohr,
+      fourier_cutoff=fourier_cutoff,
+      amp_tol_ha=amp_tol_ha,
+  )
+  pot['conjugate_tunneling'] = bool(conjugate_tunneling)
+  return pot
