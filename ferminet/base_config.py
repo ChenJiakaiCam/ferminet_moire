@@ -274,11 +274,32 @@ def default() -> ml_collections.ConfigDict:
           # into mutual nearest-neighbor pairs required before enabling joint
           # electron-hole pair MCMC sweeps.
           'pair_min_fraction': 2.0 / 3.0,
+          # Continuous-spin MCMC options (only used when
+          # cfg.network.continuous_spin=True): initial proposal width in
+          # radians for continuous layer-spin angles s_i in [0, 2 pi), plus
+          # sweep probabilities for spin-only and joint (pos+spin) moves. The
+          # remaining probability (1 - spin_move_prob - joint_move_prob) runs
+          # position-only moves so spatial width_pos and angular width_spin
+          # adapt strictly independently without spin rejection collapsing
+          # width_pos.
+          'spin_move_width': 0.5,
+          'spin_move_prob': 0.25,
+          'joint_move_prob': 0.25,
       },
       'network': {
           'network_type': 'ferminet',  # One of 'ferminet' or 'psiformer'.
           # If true, the network outputs complex numbers rather than real.
           'complex': False,
+          # Opt-in continuous-spin two-component layer-pseudospin ansatz
+          # (Li et al., arXiv:2503.11756; Melton & Mitas, PRE 96, 043305,
+          # 2017). Requires network.complex=True. Defaults to False for 100%
+          # backward compatibility.
+          'continuous_spin': False,
+          # Optional center-of-mass momentum k_p (shape (ndim,) in Bohr^-1) and
+          # primitive supercell shift vectors l (shape (n_shifts, ndim) in
+          # Bohr) for translation-symmetrized wavefunctions (Li et al. Eq. (9)).
+          'com_momentum': None,
+          'com_shifts': None,
           # Config specific to original FermiNet architecture.
           # Only used if network_type is 'ferminet'.
           'ferminet': {
@@ -392,6 +413,11 @@ def default() -> ml_collections.ConfigDict:
           'density': False,  # density matrix
           'density_basis': 'def2-tzvpd',  # basis used for DM calculation
           'dipole': False,  # dipole moment
+          # Opt-in observables for 2x2 continuous-spin moire simulations:
+          # layer pseudospin (<sigma_x>, <sigma_y>, <sigma_z>) and single-point
+          # Resta/Chern polarization Z_alpha(G_1), Z_alpha(G_2), Z_alpha(G_1+G_2).
+          'layer_pseudospin': False,
+          'chern_polarization': False,
       },
       'debug': {
           # Check optimizer state, parameters and loss and raise an exception if

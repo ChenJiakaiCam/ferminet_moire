@@ -415,3 +415,228 @@ def make_density_matrix(
         scf_approx)
 
   return density_state, density_update, density_estimator
+
+
+def make_layer_pseudospin(
+    signed_network: networks.FermiNetLike,
+    nspins: Tuple[int, ...],
+) -> Observable:
+  """Evaluates mean per-particle layer pseudospin ``(<sigma_x>, <sigma_y>, <sigma_z>)``.
+
+  Uses the exact continuous-spin derivative identities (Li et al.,
+  arXiv:2503.11756, SI Sec. IV):
+    - ``(sigma_i^z Psi) / Psi = -i d(log Psi) / d s_i``
+    - ``(sigma_i^+ Psi) / Psi = exp(+2 i s_i) (1 + i d(log Psi) / d s_i) / 2``
+    - ``(sigma_i^- Psi) / Psi = exp(-2 i s_i) (1 - i d(log Psi) / d s_i) / 2``
+    - ``sigma_x = sigma^+ + sigma^-``, ``sigma_y = -i (sigma^+ - sigma^-)``.
+
+  Returns an array of shape ``(3,)`` containing ``(sigma_x, sigma_y, sigma_z)``
+  averaged over all ``N = sum(nspins)`` particles for a single walker.
+  """
+  from ferminet.moire import spinor_hamiltonian  # pylint: disable=g-import-not-at-top
+  from ferminet.moire import tmd_homobilayer  # pylint: disable=g-import-not-at-top
+
+  counts = tuple(
+      tmd_homobilayer.require_strict_int(x, f'nspins[{i}]', min_value=0)
+      for i, x in enumerate(nspins)
+  )
+  n_tot = sum(counts)
+  if n_tot <= 0:
+    raise ValueError(f'nspins must contain at least one particle, got {nspins}.')
+
+  def _layer_pseudospin(
+      params: networks.ParamTree,
+      data: networks.FermiNetData,
+      state: Optional[DensityState] = None,
+  ) -> jnp.ndarray:
+    del state
+    p_b, p_t, s_plus, s_minus = spinor_hamiltonian.continuous_spin_pauli_ratios(
+        signed_network,
+        params,
+        data.positions,
+        data.spins,
+        data.atoms,
+        data.charges,
+    )
+    sx = jnp.real(jnp.mean(s_plus + s_minus))
+    sy = jnp.real(jnp.mean(-1.0j * (s_plus - s_minus)))
+    sz = jnp.real(jnp.mean(p_b - p_t))
+    return jnp.stack([sx, sy, sz], axis=0)
+
+  return _layer_pseudospin
+
+
+def make_channel_layer_pseudospin(
+    signed_network: networks.FermiNetLike,
+    nspins: Tuple[int, ...],
+) -> Observable:
+  """Evaluates per-spin/valley-channel layer pseudospin.
+
+  For length-1 or length-2 ``nspins``, returns shape ``(2, 3)`` (rows: up, down;
+  zeros for an unoccupied channel). For multi-valley ``len(nspins) >= 2``,
+  returns shape ``(len(nspins), 3)`` (one row per channel).
+  """
+  from ferminet.moire import spinor_hamiltonian  # pylint: disable=g-import-not-at-top
+  from ferminet.moire import tmd_homobilayer  # pylint: disable=g-import-not-at-top
+
+  counts = tuple(
+      tmd_homobilayer.require_strict_int(x, f'nspins[{i}]', min_value=0)
+      for i, x in enumerate(nspins)
+  )
+  if not counts or sum(counts) <= 0:
+    raise ValueError(
+        f'nspins must contain at least one particle, got {nspins!r}.'
+    )
+  padded_counts = counts if len(counts) >= 2 else (counts[0], 0)
+
+  def _channel_pseudospin(
+      params: networks.ParamTree,
+      data: networks.FermiNetData,
+      state: Optional[DensityState] = None,
+  ) -> jnp.ndarray:
+    del state
+    p_b, p_t, s_plus, s_minus = spinor_hamiltonian.continuous_spin_pauli_ratios(
+        signed_network,
+        params,
+        data.positions,
+        data.spins,
+        data.atoms,
+        data.charges,
+    )
+    sx = jnp.real(s_plus + s_minus)
+    sy = jnp.real(-1.0j * (s_plus - s_minus))
+    sz = jnp.real(p_b - p_t)
+    zero3 = jnp.zeros((3,), dtype=data.positions.dtype)
+    rows = []
+    offset = 0
+    for count in padded_counts:
+      if count > 0:
+        sl = slice(offset, offset + count)
+        rows.append(
+            jnp.stack(
+                [jnp.mean(sx[sl]), jnp.mean(sy[sl]), jnp.mean(sz[sl])],
+                axis=0,
+            )
+        )
+        offset += count
+      else:
+        rows.append(zero3)
+    return jnp.stack(rows, axis=0)
+
+  return _channel_pseudospin
+
+
+def make_chern_polarization(
+    lattice: jnp.ndarray | np.ndarray,
+    nspins: Tuple[int, ...],
+) -> Observable:
+  """Evaluates single-point many-body Chern polarization operators ``Z_alpha(G)``.
+
+  Implements Eq. (6)-(7) of Li et al. (arXiv:2503.11756) / Kang et al.
+  (PRL 126, 016402, 2021) / Gilardoni et al. (PRB 106, L161106, 2022):
+
+    ``Z_alpha(G) = exp(i G . sum_{i in alpha} r_i^alpha)``
+    ``rho_alpha = <Z_alpha(G_1 + G_2)> / (<Z_alpha(G_1)> <Z_alpha(G_2)>)``
+    ``Arg[rho_alpha] / pi -> C_alpha mod 2`` (in the thermodynamic limit).
+
+  Returns a real array of shape ``(2, 6)`` for ``alpha in (up, down)`` where
+  each row holds:
+    ``[Re Z(G_1), Im Z(G_1), Re Z(G_2), Im Z(G_2), Re Z(G_1+G_2), Im Z(G_1+G_2)]``
+  (all zeros for an unoccupied spin channel).
+
+  IMPORTANT:
+    1. The single-point Chern marker formula ``Arg[rho_alpha]/pi -> C_alpha mod 2``
+       is designed for **integer per-spin fillings** ``N_alpha % N_cell == 0``
+       (which is sufficient for ``N_alpha M^-1 in Z^{2x2}``, ``L_sim = L_prim @ M``).
+       Under primitive translations, ``Z_alpha(G_j)`` is symmetry-allowed in a
+       translation eigenstate iff row ``j`` of ``N_alpha M^-1`` is integer;
+       however, symmetry allowance alone at fractional filling does NOT guarantee
+       a quantized single-point Chern number (and translation-symmetry-breaking
+       states can exhibit nonzero ``<Z>`` even when translation eigenstates vanish).
+    2. For production Chern evaluation, ALWAYS average the logged complex
+       ``Z_alpha(G)`` components over equilibrated inference steps FIRST and
+       then call ``chern_marker_from_polarizations`` on the averaged ``Z``.
+       Do NOT average per-step ``Arg[rho_alpha] / pi`` values.
+  """
+  from ferminet.moire import tmd_homobilayer  # pylint: disable=g-import-not-at-top
+
+  lat_np = np.asarray(lattice, dtype=np.float64)
+  if lat_np.shape != (2, 2):
+    raise ValueError(
+        f'make_chern_polarization expects a (2, 2) lattice, got {lat_np.shape}.'
+    )
+  counts = tuple(
+      tmd_homobilayer.require_strict_int(x, f'nspins[{i}]', min_value=0)
+      for i, x in enumerate(nspins)
+  )
+  if not counts or sum(counts) <= 0:
+    raise ValueError(
+        f'nspins must contain at least one particle, got {nspins!r}.'
+    )
+  padded_counts = counts if len(counts) >= 2 else (counts[0], 0)
+  n_tot = sum(padded_counts)
+
+  # Supercell reciprocal lattice vectors G_1, G_2 (rows of 2 pi L^-1).
+  rec_np = 2.0 * np.pi * np.linalg.inv(lat_np)
+  g_mat_np = np.stack([rec_np[0], rec_np[1], rec_np[0] + rec_np[1]], axis=0)
+
+  def _eval_channel(r_sum: jnp.ndarray, g_mat: jnp.ndarray) -> jnp.ndarray:
+    phases = g_mat @ r_sum  # (3,)
+    c = jnp.cos(phases)
+    s = jnp.sin(phases)
+    return jnp.stack([c[0], s[0], c[1], s[1], c[2], s[2]], axis=0)
+
+  def _chern_pol(
+      params: networks.ParamTree,
+      data: networks.FermiNetData,
+      state: Optional[DensityState] = None,
+  ) -> jnp.ndarray:
+    del params, state
+    coords = jnp.reshape(data.positions, (n_tot, 2))
+    g_mat = jnp.asarray(g_mat_np, dtype=coords.dtype)
+    zero6 = jnp.zeros((6,), dtype=coords.dtype)
+    rows = []
+    offset = 0
+    for count in padded_counts:
+      if count > 0:
+        rows.append(
+            _eval_channel(jnp.sum(coords[offset : offset + count], axis=0), g_mat)
+        )
+        offset += count
+      else:
+        rows.append(zero6)
+    return jnp.stack(rows, axis=0)
+
+  return _chern_pol
+
+
+def chern_marker_from_polarizations(
+    z_mean: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+  """Computes ``(rho_alpha, Arg[rho_alpha] / pi)`` from averaged ``Z_alpha``.
+
+  Args:
+    z_mean: Averaged output of ``make_chern_polarization``, shape ``(2, 6)``
+      (or ``(6,)`` for a single channel).
+
+  Returns:
+    ``(rho, arg_over_pi)`` complex128 and float64 arrays of shape ``(2,)``
+    (or scalars if input was 1D), with ``nan`` for unoccupied / zero-denominator
+    channels.
+  """
+  arr = np.asarray(z_mean, dtype=np.float64)
+  is_1d = arr.ndim == 1
+  if is_1d:
+    arr = arr[None, :]
+  z1 = arr[:, 0] + 1.0j * arr[:, 1]
+  z2 = arr[:, 2] + 1.0j * arr[:, 3]
+  z12 = arr[:, 4] + 1.0j * arr[:, 5]
+  denom = z1 * z2
+  valid = np.abs(denom) > 1e-15
+  rho = np.full((arr.shape[0],), np.nan + 1.0j * np.nan, dtype=np.complex128)
+  arg_over_pi = np.full((arr.shape[0],), np.nan, dtype=np.float64)
+  rho[valid] = z12[valid] / denom[valid]
+  arg_over_pi[valid] = np.angle(rho[valid]) / np.pi
+  if is_1d:
+    return rho[0], arg_over_pi[0]
+  return rho, arg_over_pi

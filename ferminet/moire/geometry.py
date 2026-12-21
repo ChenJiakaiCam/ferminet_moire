@@ -1093,9 +1093,11 @@ def _is_moire_system_config(cfg: Any) -> bool:
   sys_cfg = cfg.system
   if 'moire' in sys_cfg and sys_cfg.get('moire') is not None:
     return True
-  if (
-      sys_cfg.get('make_local_energy_fn')
-      == 'ferminet.moire.hamiltonian.local_energy'
+  if 'spinor_moire' in sys_cfg and sys_cfg.get('spinor_moire') is not None:
+    return True
+  if sys_cfg.get('make_local_energy_fn') in (
+      'ferminet.moire.hamiltonian.local_energy',
+      'ferminet.moire.spinor_hamiltonian.local_energy',
   ):
     return True
   le_kwargs = sys_cfg.get('make_local_energy_kwargs')
@@ -1145,6 +1147,14 @@ def _validate_no_anisotropic_fields_when_disabled(cfg: Any) -> None:
   if cfg is None or 'system' not in cfg or cfg.system is None:
     return
   sys_cfg = cfg.system
+  if (
+      sys_cfg.get('make_local_energy_fn')
+      == 'ferminet.moire.spinor_hamiltonian.local_energy'
+  ):
+    # 2x2 spinor continuum Hamiltonians validate and consume their own
+    # optional mass_tensor / fourier_2x2_potentials natively without requiring
+    # the scalar bilayer anisotropic=True flag.
+    return
   mcfg = sys_cfg.get('moire') if 'moire' in sys_cfg else None
   le_kwargs = (
       dict(sys_cfg.get('make_local_energy_kwargs'))
@@ -2158,6 +2168,9 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
   if not is_aniso:
     prim_lat = None
     moire_period = None
+    spinor_mcfg = (
+        sys_cfg.get('spinor_moire') if 'spinor_moire' in sys_cfg else None
+    )
     if mcfg is not None and mcfg.get('primitive_lattice') is not None:
       prim_lat = mcfg.get('primitive_lattice')
     elif mcfg is not None and mcfg.get('lattice_constant') is not None:
@@ -2170,6 +2183,52 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
       prim_lat = le_kwargs.get('lattice')
     elif sys_cfg.get('lattice') is not None:
       prim_lat = sys_cfg.get('lattice')
+
+    if (
+        masses is None
+        and mass_e is None
+        and mass_h is None
+        and (
+            sys_cfg.get('make_local_energy_fn')
+            == 'ferminet.moire.spinor_hamiltonian.local_energy'
+            or spinor_mcfg is not None
+        )
+    ):
+      raw_mass_tensor = le_kwargs.get('mass_tensor')
+      if raw_mass_tensor is not None:
+        mt_arr = np.asarray(raw_mass_tensor, dtype=np.float64)
+        if mt_arr.shape == (2, 2):
+          m_val = effective_scalar_mass(mt_arr, 'mass_tensor')
+        elif mt_arr.ndim == 3 and mt_arr.shape[1:] == (2, 2):
+          m_val = _validate_positive_float(
+              float(
+                  np.mean([
+                      effective_scalar_mass(mt_arr[idx], f'mass_tensor[{idx}]')
+                      for idx in range(mt_arr.shape[0])
+                  ])
+              ),
+              'mass_tensor',
+          )
+        else:
+          raise ValueError(
+              f'Unsupported mass_tensor shape {mt_arr.shape} for energy scale.'
+          )
+        if prim_lat is not None:
+          a_m = average_lattice_period(prim_lat)
+        else:
+          a_m = _validate_positive_float(moire_period, 'moire_period')
+        return float(1.0 / (2.0 * m_val * (a_m ** 2)))
+      raw_mass = le_kwargs.get('mass')
+      if raw_mass is None and spinor_mcfg is not None:
+        raw_mass = spinor_mcfg.get('mass')
+      if raw_mass is not None:
+        m_arr = np.asarray(raw_mass, dtype=np.float64).reshape(-1)
+        m_val = _validate_positive_float(float(np.mean(m_arr)), 'mass')
+        if prim_lat is not None:
+          a_m = float(np.linalg.norm(validate_lattice_2d(prim_lat)[:, 0]))
+        else:
+          a_m = _validate_positive_float(moire_period, 'moire_period')
+        return float(1.0 / (2.0 * m_val * (a_m ** 2)))
 
     return moire_energy_scale(
         mass_e=mass_e,

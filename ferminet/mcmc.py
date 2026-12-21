@@ -74,6 +74,159 @@ def _log_prob_gaussian(x, mu, sigma):
   return numer - denom
 
 
+def wrap_continuous_spins(spins: jnp.ndarray) -> jnp.ndarray:
+  """Wraps continuous layer-spin angles into ``[0, 2 pi)``."""
+  two_pi = jnp.asarray(2.0 * np.pi, dtype=spins.dtype)
+  return jnp.mod(spins, two_pi)
+
+
+def mh_continuous_spin_update(
+    params: networks.ParamTree,
+    f: networks.LogFermiNetLike,
+    data: networks.FermiNetData,
+    key: chex.PRNGKey,
+    lp_1,
+    num_accepts,
+    stddev_pos: float | jnp.ndarray = 0.02,
+    stddev_spin: float | jnp.ndarray = 0.5,
+    move_pos: bool = True,
+    move_spin: bool = True,
+    atoms=None,
+    ndim: int = 2,
+    map_to_cell: Callable[[jnp.ndarray], jnp.ndarray] = lambda x: x,
+    blocks: int = 1,
+    i: int | jnp.ndarray = 0,
+    periodic: bool = False,
+):
+  """Performs one MH step updating positions, continuous spins ``s``, or both.
+
+  Supports three distinct move types controlled by ``(move_pos, move_spin)``:
+    - ``(True, False)``: position-only move (adapts ``width_pos`` cleanly).
+    - ``(False, True)``: spin-only move (adapts ``width_spin`` cleanly).
+    - ``(True, True)``: joint ``(r, s)`` move for coupled position-layer jumps.
+
+  Both spatial wrapping into the supercell and angular wrapping ``s mod 2 pi``
+  preserve exact symmetric transition kernels for zero-mean Gaussian proposals,
+  so the Metropolis-Hastings acceptance ratio is ``exp(lp_2 - lp_1)``.
+  Asymmetric nuclear-distance scaling (``atoms is not None``) is rejected under
+  periodic boundary conditions (``periodic=True``) because cell wrapping breaks
+  proposal symmetry and violates detailed balance.
+
+  When ``blocks > 1``, electrons are partitioned evenly across all ``blocks``
+  blocks via ``block_id(e) = (e * blocks) // nelec`` (requiring
+  ``blocks <= nelec``), so every block updates at least one genuine electron
+  and empty dummy blocks can never inflate acceptance statistics.
+  """
+  if not move_pos and not move_spin:
+    raise ValueError(
+        'mh_continuous_spin_update requires at least one of move_pos or '
+        'move_spin to be True.'
+    )
+  if periodic and atoms is not None:
+    raise ValueError(
+        'Asymmetric nuclear-distance-scaled proposals (atoms is not None) are '
+        'not supported for periodic continuous-spin MCMC because cell wrapping '
+        'breaks reverse-proposal symmetry and violates detailed balance. Set '
+        'scale_by_nuclear_distance=False.'
+    )
+  if (
+      isinstance(blocks, bool)
+      or not isinstance(blocks, (int, np.integer))
+      or int(blocks) < 1
+  ):
+    raise ValueError(
+        f'blocks must be a positive integer, got {blocks!r}.'
+    )
+  blocks_int = int(blocks)
+
+  key, subkey_pos, subkey_spin, subkey_acc = jax.random.split(key, 4)
+  x1 = data.positions
+  s1 = data.spins
+  batch_size = x1.shape[0]
+  nelec = s1.shape[-1]
+  if blocks_int > nelec:
+    raise ValueError(
+        f'blocks ({blocks_int}) cannot exceed the number of electrons '
+        f'({nelec}) in continuous-spin MCMC.'
+    )
+
+  if blocks_int > 1:
+    if atoms is not None:
+      raise NotImplementedError(
+          'Asymmetric nuclear-distance proposals with blocks > 1 are not '
+          'supported in mh_continuous_spin_update.'
+      )
+    ii = i % blocks_int
+    # Partition electrons evenly across all blocks: every block receives
+    # floor(nelec / blocks) or ceil(nelec / blocks) >= 1 real electrons.
+    block_ids = (np.arange(nelec, dtype=np.int64) * blocks_int) // nelec
+    block_masks_np = (
+        block_ids[None, :] == np.arange(blocks_int, dtype=np.int64)[:, None]
+    )
+    elec_mask = jnp.asarray(block_masks_np, dtype=x1.dtype)[ii]  # (nelec,)
+    if move_pos:
+      dx = (
+          stddev_pos
+          * jax.random.normal(subkey_pos, shape=(batch_size, nelec, ndim))
+          * elec_mask[None, :, None]
+      )
+      x2 = map_to_cell(x1 + jnp.reshape(dx, x1.shape))
+    else:
+      x2 = x1
+    lq_1 = 0.0
+    lq_2 = 0.0
+    if move_spin:
+      ds = (
+          stddev_spin
+          * jax.random.normal(subkey_spin, shape=(batch_size, nelec))
+          * elec_mask[None, :]
+      )
+      s2 = wrap_continuous_spins(s1 + ds)
+    else:
+      s2 = s1
+  else:
+    if move_pos:
+      if atoms is None:
+        x2 = map_to_cell(
+            x1 + stddev_pos * jax.random.normal(subkey_pos, shape=x1.shape)
+        )
+        lq_1 = 0.0
+        lq_2 = 0.0
+      else:
+        x1_4d = jnp.reshape(x1, [batch_size, -1, 1, ndim])
+        hmean1 = _harmonic_mean(x1_4d, atoms)
+        x2_4d = x1_4d + stddev_pos * hmean1 * jax.random.normal(
+            subkey_pos, shape=x1_4d.shape
+        )
+        lq_1 = _log_prob_gaussian(x2_4d, x1_4d, stddev_pos * hmean1)
+        hmean2 = _harmonic_mean(x2_4d, atoms)
+        lq_2 = _log_prob_gaussian(x1_4d, x2_4d, stddev_pos * hmean2)
+        x2 = jnp.reshape(x2_4d, x1.shape)
+    else:
+      x2 = x1
+      lq_1 = 0.0
+      lq_2 = 0.0
+    if move_spin:
+      s2 = wrap_continuous_spins(
+          s1 + stddev_spin * jax.random.normal(subkey_spin, shape=s1.shape)
+      )
+    else:
+      s2 = s1
+
+  lp_2 = 2.0 * f(params, x2, s2, data.atoms, data.charges)
+  ratio = lp_2 - lp_1 + lq_2 - lq_1
+  rnd = jnp.log(jax.random.uniform(subkey_acc, shape=ratio.shape))
+  cond = ratio > rnd
+  x_new = jnp.where(cond[..., None], x2, x1)
+  s_new = jnp.where(cond[..., None], s2, s1)
+  lp_new = jnp.where(cond, lp_2, lp_1)
+  num_accepts = num_accepts + jnp.sum(cond)
+  new_data = networks.FermiNetData(
+      **(dict(data) | {'positions': x_new, 'spins': s_new})
+  )
+  return new_data, key, lp_new, num_accepts
+
+
 def mh_accept(x1, x2, lp_1, lp_2, ratio, key, num_accepts):
   """Given state, proposal, and probabilities, execute MH accept/reject step."""
   key, subkey = jax.random.split(key)
@@ -1148,6 +1301,9 @@ def make_mcmc_step(
     pair_lattice: jnp.ndarray | np.ndarray | None = None,
     hop_vectors: jnp.ndarray | np.ndarray | None = None,
     return_stats: bool = False,
+    continuous_spin: bool = False,
+    spin_move_prob: float = 0.25,
+    joint_move_prob: float | None = None,
 ):
   """Creates the MCMC step function.
 
@@ -1214,10 +1370,89 @@ def make_mcmc_step(
     raise ValueError(
         f'pair_min_fraction must be in [0, 1], got {pair_min_fraction}.'
     )
+  spin_move_prob = float(spin_move_prob)
+  if not 0.0 <= spin_move_prob <= 1.0:
+    raise ValueError(
+        f'spin_move_prob must be in [0, 1], got {spin_move_prob}.'
+    )
+  if joint_move_prob is None:
+    resolved_joint_prob = min(0.25, max(0.0, 1.0 - spin_move_prob))
+  else:
+    resolved_joint_prob = float(joint_move_prob)
+  if not 0.0 <= resolved_joint_prob <= 1.0:
+    raise ValueError(
+        f'joint_move_prob must be in [0, 1], got {resolved_joint_prob}.'
+    )
+  if spin_move_prob + resolved_joint_prob > 1.0 + 1e-12:
+    raise ValueError(
+        f'spin_move_prob ({spin_move_prob}) + joint_move_prob '
+        f'({resolved_joint_prob}) must be <= 1.0.'
+    )
+  pos_move_prob = max(0.0, 1.0 - spin_move_prob - resolved_joint_prob)
+
+  if continuous_spin:
+    if (
+        isinstance(blocks, bool)
+        or not isinstance(blocks, (int, np.integer))
+        or int(blocks) < 1
+    ):
+      raise ValueError(
+          f'blocks must be a positive integer for continuous_spin MCMC, got {blocks!r}.'
+      )
+    if (
+        isinstance(steps, bool)
+        or not isinstance(steps, (int, np.integer))
+        or int(steps) < 1
+    ):
+      raise ValueError(
+          f'steps must be a positive integer (>= 1) for continuous_spin MCMC, '
+          f'got {steps!r}.'
+      )
+    if spin_move_prob + resolved_joint_prob <= 0.0:
+      raise ValueError(
+          'continuous_spin MCMC requires spin_move_prob + joint_move_prob > 0 '
+          'so continuous layer-spin angles are sampled (got '
+          f'spin_move_prob={spin_move_prob}, '
+          f'joint_move_prob={resolved_joint_prob}).'
+      )
+    if pos_move_prob + resolved_joint_prob <= 0.0:
+      raise ValueError(
+          'continuous_spin MCMC requires pos_move_prob + joint_move_prob > 0 '
+          '(i.e. spin_move_prob < 1.0) so spatial positions are sampled (got '
+          f'spin_move_prob={spin_move_prob}, '
+          f'joint_move_prob={resolved_joint_prob}).'
+      )
+    if lattice is not None and atoms is not None:
+      raise ValueError(
+          'scale_by_nuclear_distance (atoms is not None) is not supported for '
+          'periodic continuous_spin MCMC because wrapping into the simulation '
+          'cell breaks nuclear-distance proposal symmetry and violates '
+          'detailed balance. Set scale_by_nuclear_distance=False.'
+      )
+    if nspins is not None:
+      for n_ch in nspins:
+        if (
+            isinstance(n_ch, bool)
+            or not isinstance(n_ch, (int, np.integer))
+            or int(n_ch) < 0
+        ):
+          raise ValueError(
+              f'nspins must contain non-negative integers, got {nspins!r}.'
+          )
+      if int(blocks) > sum(int(x) for x in nspins):
+        raise ValueError(
+            f'blocks ({int(blocks)}) cannot exceed total electrons '
+            f'({sum(int(x) for x in nspins)}) in continuous_spin MCMC.'
+        )
 
   resolved_layer_counts = _resolve_layer_counts(nspins, layer_counts)
   n_e, n_h = resolved_layer_counts
   use_pair_moves = (pair_prob > 0.0) and (n_e > 0) and (n_h > 0)
+  if continuous_spin and use_pair_moves:
+    raise ValueError(
+        'continuous_spin=True cannot be combined with electron-hole pair '
+        'moves (pair_prob > 0).'
+    )
   min_pairs_required = pair_min_fraction * float(min(n_e, n_h))
   if use_pair_moves and pair_radius <= 0.0:
     raise ValueError(
@@ -1296,7 +1531,244 @@ def make_mcmc_step(
     logprob = 2.0 * batch_network(
         params, pos, data.spins, data.atoms, data.charges
     )
-    
+
+    if continuous_spin:
+      if width_arr.ndim > 0 and width_arr.shape[-1] == 2:
+        pos_width = width_arr[..., 0]
+        spin_width = width_arr[..., 1]
+      else:
+        pos_width = width
+        spin_width = jnp.minimum(
+            jnp.asarray(width, dtype=pos.dtype),
+            jnp.asarray(np.pi, dtype=pos.dtype),
+        )
+      batch_f = jnp.asarray(float(batch_per_device), dtype=jnp.float32)
+      key, mode_key, perm_key = jax.random.split(key, 3)
+      # Unbiased randomized systematic stratification of move modes in
+      # {0: pos-only, 1: spin-only, 2: joint}:
+      #   u_k = (k + xi) / steps, xi ~ U(0, 1), then random permutation.
+      # Properties:
+      #   - Exact unbiased expectation E[N_m / steps] == p_m for every steps >= 1
+      #     and every probability p_m (zero distortion even for rare moves).
+      #   - Minimum-variance counts N_m in {floor(steps*p_m), ceil(steps*p_m)},
+      #     guaranteeing >= 1 sweep whenever steps * p_m >= 1 with no overwrites.
+      #   - State-independent schedule -> exact invariance of |Psi|^2.
+      xi = jax.random.uniform(mode_key, shape=(), dtype=jnp.float32)
+      u_mode = (jnp.arange(steps, dtype=jnp.float32) + xi) / float(steps)
+      pos_thresh = -1.0 if pos_move_prob <= 0.0 else float(pos_move_prob)
+      spin_thresh = (
+          2.0
+          if resolved_joint_prob <= 0.0
+          else float(pos_move_prob + spin_move_prob)
+      )
+      sweep_modes = jnp.where(
+          u_mode < pos_thresh,
+          jnp.int32(0),
+          jnp.where(u_mode < spin_thresh, jnp.int32(1), jnp.int32(2)),
+      )
+      sweep_modes = jax.random.permutation(perm_key, sweep_modes)
+
+      is_periodic = lattice is not None
+
+      def _tracked_pos_only_step(args):
+        i, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_p,
+            try_p,
+            acc_s,
+            try_s,
+            acc_j,
+            try_j,
+        ) = carry
+        next_data, next_key, next_lp, step_acc = mh_continuous_spin_update(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev_pos=pos_width,
+            stddev_spin=spin_width,
+            move_pos=True,
+            move_spin=False,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            blocks=blocks,
+            i=i,
+            periodic=is_periodic,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_p + jnp.sum(step_acc).astype(jnp.float32),
+            try_p + batch_f,
+            acc_s,
+            try_s,
+            acc_j,
+            try_j,
+        )
+
+      def _tracked_spin_only_step(args):
+        i, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_p,
+            try_p,
+            acc_s,
+            try_s,
+            acc_j,
+            try_j,
+        ) = carry
+        next_data, next_key, next_lp, step_acc = mh_continuous_spin_update(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev_pos=pos_width,
+            stddev_spin=spin_width,
+            move_pos=False,
+            move_spin=True,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            blocks=blocks,
+            i=i,
+            periodic=is_periodic,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_p,
+            try_p,
+            acc_s + jnp.sum(step_acc).astype(jnp.float32),
+            try_s + batch_f,
+            acc_j,
+            try_j,
+        )
+
+      def _tracked_joint_step(args):
+        i, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_p,
+            try_p,
+            acc_s,
+            try_s,
+            acc_j,
+            try_j,
+        ) = carry
+        next_data, next_key, next_lp, step_acc = mh_continuous_spin_update(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev_pos=pos_width,
+            stddev_spin=spin_width,
+            move_pos=True,
+            move_spin=True,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            blocks=blocks,
+            i=i,
+            periodic=is_periodic,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_p,
+            try_p,
+            acc_s,
+            try_s,
+            acc_j + jnp.sum(step_acc).astype(jnp.float32),
+            try_j + batch_f,
+        )
+
+      def _cspin_step_fn(i, carry):
+        mode = sweep_modes[i // blocks]
+        return lax.switch(
+            mode,
+            (
+                _tracked_pos_only_step,
+                _tracked_spin_only_step,
+                _tracked_joint_step,
+            ),
+            (i, carry),
+        )
+
+      zero_f = jnp.zeros((), dtype=jnp.float32)
+      (
+          new_data,
+          key,
+          _,
+          n_acc_pos,
+          n_try_pos,
+          n_acc_spin,
+          n_try_spin,
+          n_acc_joint,
+          n_try_joint,
+      ) = lax.fori_loop(
+          0,
+          nsteps,
+          _cspin_step_fn,
+          (data, key, logprob, zero_f, zero_f, zero_f, zero_f, zero_f, zero_f),
+      )
+      n_acc_pos = _safe_psum(n_acc_pos)
+      n_try_pos = _safe_psum(n_try_pos)
+      n_acc_spin = _safe_psum(n_acc_spin)
+      n_try_spin = _safe_psum(n_try_spin)
+      n_acc_joint = _safe_psum(n_acc_joint)
+      n_try_joint = _safe_psum(n_try_joint)
+      total_acc = n_acc_pos + n_acc_spin + n_acc_joint
+      total_try = n_try_pos + n_try_spin + n_try_joint
+      pmove = jnp.where(
+          total_try > 0.0, total_acc / jnp.maximum(total_try, 1.0), 0.0
+      )
+      if not return_stats:
+        return new_data, pmove
+      pmove_pos = jnp.where(
+          n_try_pos > 0.0,
+          n_acc_pos / jnp.maximum(n_try_pos, 1.0),
+          jnp.nan,
+      )
+      pmove_spin = jnp.where(
+          n_try_spin > 0.0,
+          n_acc_spin / jnp.maximum(n_try_spin, 1.0),
+          jnp.nan,
+      )
+      pmove_joint = jnp.where(
+          n_try_joint > 0.0,
+          n_acc_joint / jnp.maximum(n_try_joint, 1.0),
+          jnp.nan,
+      )
+      return new_data, {
+          'pmove': pmove,
+          'pmove_pos': pmove_pos,
+          'pmove_spin': pmove_spin,
+          'pmove_joint': pmove_joint,
+          'n_try_pos': n_try_pos,
+          'n_acc_pos': n_acc_pos,
+          'n_try_spin': n_try_spin,
+          'n_acc_spin': n_acc_spin,
+          'n_try_joint': n_try_joint,
+          'n_acc_joint': n_acc_joint,
+      }
+
     #Just normal MH update, no pair moves
     if not use_pair_moves and not return_stats:
       def legacy_single_step_fn(i, x):
@@ -1808,3 +2280,90 @@ def update_mcmc_width(
     elif np.mean(pmoves) < pmove_min:
       width /= 1.1
   return width, pmoves
+
+
+def init_continuous_spin_mcmc_width(
+    move_width: float,
+    spin_move_width: float = 0.5,
+    min_spin_width: float = 1e-4,
+    max_spin_width: float = float(np.pi),
+) -> jnp.ndarray:
+  """Initializes ``[width_pos, width_spin]`` state for continuous-spin MCMC."""
+  w_pos = float(move_width)
+  w_spin_raw = float(spin_move_width)
+  if not np.isfinite(w_pos) or w_pos <= 0.0:
+    raise ValueError(
+        f'move_width must be finite and positive, got {move_width!r}.'
+    )
+  if not np.isfinite(w_spin_raw) or w_spin_raw <= 0.0:
+    raise ValueError(
+        f'spin_move_width must be finite and positive, got {spin_move_width!r}.'
+    )
+  w_spin = float(np.clip(w_spin_raw, min_spin_width, max_spin_width))
+  return jnp.asarray([w_pos, w_spin], dtype=jnp.float32)
+
+
+def init_continuous_spin_adaptation_state(
+    adapt_frequency: int,
+) -> dict[str, Any]:
+  """Initializes rolling acceptance accumulators for continuous-spin MCMC."""
+  n = max(1, int(adapt_frequency))
+  return {
+      'try_pos': np.zeros(n, dtype=np.float64),
+      'acc_pos': np.zeros(n, dtype=np.float64),
+      'try_spin': np.zeros(n, dtype=np.float64),
+      'acc_spin': np.zeros(n, dtype=np.float64),
+  }
+
+
+def update_continuous_spin_mcmc_widths(
+    t: int,
+    width: jnp.ndarray,
+    adapt_frequency: int,
+    mcmc_stats: Mapping[str, jnp.ndarray | np.ndarray | float],
+    adapt_state: dict[str, Any],
+    pmove_max: float = 0.55,
+    pmove_min: float = 0.50,
+    min_spin_width: float = 1e-4,
+    max_spin_width: float = float(np.pi),
+) -> tuple[jnp.ndarray, dict[str, Any]]:
+  """Independently adapts ``width[..., 0]`` (pos) and ``width[..., 1]`` (spin).
+
+  Clamps ``width[..., 1]`` to ``[min_spin_width, max_spin_width]`` so pure
+  layer-polarized (ferroelectric) states where ``|Psi|^2`` is independent of
+  ``s`` saturate smoothly at ``pi`` instead of diverging.
+  """
+  if adapt_frequency <= 0:
+    return width, adapt_state
+  t_since_update = t % adapt_frequency
+  adapt_state['try_pos'][t_since_update] = float(
+      np.asarray(mcmc_stats['n_try_pos']).reshape(-1)[0]
+  )
+  adapt_state['acc_pos'][t_since_update] = float(
+      np.asarray(mcmc_stats['n_acc_pos']).reshape(-1)[0]
+  )
+  adapt_state['try_spin'][t_since_update] = float(
+      np.asarray(mcmc_stats['n_try_spin']).reshape(-1)[0]
+  )
+  adapt_state['acc_spin'][t_since_update] = float(
+      np.asarray(mcmc_stats['n_acc_spin']).reshape(-1)[0]
+  )
+  if t > 0 and t_since_update == 0:
+    total_try_p = float(np.sum(adapt_state['try_pos']))
+    if total_try_p > 0.0:
+      a_p = float(np.sum(adapt_state['acc_pos'])) / total_try_p
+      if a_p > pmove_max:
+        width = width.at[..., 0].multiply(1.1)
+      elif a_p < pmove_min:
+        width = width.at[..., 0].divide(1.1)
+    total_try_s = float(np.sum(adapt_state['try_spin']))
+    if total_try_s > 0.0:
+      a_s = float(np.sum(adapt_state['acc_spin'])) / total_try_s
+      if a_s > pmove_max:
+        width = width.at[..., 1].multiply(1.1)
+      elif a_s < pmove_min:
+        width = width.at[..., 1].divide(1.1)
+      width = width.at[..., 1].set(
+          jnp.clip(width[..., 1], min_spin_width, max_spin_width)
+      )
+  return width, adapt_state
