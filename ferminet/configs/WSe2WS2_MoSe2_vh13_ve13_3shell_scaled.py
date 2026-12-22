@@ -203,7 +203,7 @@ def _configure_moire_system(
             mcfg.get('allow_charged_capacitor', False)
         ),
     }
-    local_energy_kwargs = dict(cfg.system.make_local_energy_kwargs)
+    local_energy_kwargs = dict(cfg.system.get('make_local_energy_kwargs') or {})
     local_energy_kwargs.update(local_energy_defaults)
     cfg.system.make_local_energy_kwargs = local_energy_kwargs
     
@@ -362,6 +362,10 @@ def get_config() -> ml_collections.ConfigDict:
       'ewald_alpha': None, # Defaults to 5.0/h_min, which was also used in pyQMC and JaQMC
       'include_capacitor': True,
       'allow_charged_capacitor': False,
+      # Opt-in dual-gate metallic screening (all lengths in Bohr; 1 nm = 18.8973 Bohr).
+      # Set include_gates=True with gate_distance (symmetric d_b=d_t) or both
+      # (gate_distance_bottom, gate_distance_top) to enable screened dual-gate Ewald.
+      **geometry.default_moire_ewald_gate_config(),
   }, type_safe=False)
 
   cfg = _configure_moire_system(cfg)

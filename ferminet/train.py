@@ -476,6 +476,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
   from ferminet.moire import uhf_pretrain  # pylint: disable=g-import-not-at-top
   cfg = moire_geometry.apply_moire_anisotropic_config(cfg)
   cfg = moire_geometry.apply_moire_unit_cell_config(cfg)
+  cfg = moire_geometry.apply_moire_ewald_gates_config(cfg)
 
   # Convert mol config into array of atomic positions and charges
   atoms = jnp.stack([jnp.array(atom.coords) for atom in cfg.system.molecule])
