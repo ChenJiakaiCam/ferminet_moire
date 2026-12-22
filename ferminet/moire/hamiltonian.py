@@ -1494,6 +1494,13 @@ def local_energy(
     fourier_amps_q3: Optional[Sequence[float] | geometry.Array] = None,
     fourier_phases_q3: Optional[ScalarOrSequence] = None,
     fourier_const_q3: float = 0.0,
+    *,
+    include_gates: bool = False,
+    gate_distance: Optional[float] = None,
+    gate_distance_bottom: Optional[float] = None,
+    gate_distance_top: Optional[float] = None,
+    dielectric_constant_parallel: Optional[float] = None,
+    dielectric_constant_perp: Optional[float] = None,
 ) -> hamiltonian.LocalEnergy:
   """Creates the local energy function for a 2D electron-hole moire bilayer.
 
@@ -1533,7 +1540,25 @@ def local_energy(
     ewald_alpha: Optional explicit Ewald splitting parameter.
     include_capacitor: Whether to include the ``G = 0`` capacitor term.
     allow_charged_capacitor: Whether to permit ``include_capacitor=True`` when
-      ``n_electrons != n_holes`` and ``interlayer_distance > 0``.
+      ``n_electrons != n_holes`` and ``interlayer_distance > 0`` (ungated).
+    include_gates: If True, enable exact dual-gate metallic screening in the
+      2D-periodic Coulomb Ewald sum using ``gate_distance`` or
+      ``(gate_distance_bottom, gate_distance_top)``. Default False (100%
+      backward-compatible ungated Coulomb).
+    gate_distance: Symmetric distance ``d_b = d_t > 0`` in Bohr from each
+      carrier layer to its adjacent metallic gate (used when
+      ``include_gates=True``).
+    gate_distance_bottom: Distance ``d_b > 0`` in Bohr from the bottom
+      (electron / block 0) layer to the bottom gate (used when
+      ``include_gates=True``).
+    gate_distance_top: Distance ``d_t > 0`` in Bohr from the top (hole / block
+      1) layer to the top gate (used when ``include_gates=True``).
+    dielectric_constant_parallel: Optional in-plane relative permittivity
+      ``epsilon_parallel > 0`` for uniaxial anisotropic dielectrics (e.g. hBN).
+      Must be provided together with ``dielectric_constant_perp``.
+    dielectric_constant_perp: Optional out-of-plane relative permittivity
+      ``epsilon_perp > 0`` for uniaxial anisotropic dielectrics. Must be
+      provided together with ``dielectric_constant_parallel``.
     anisotropic: If ``True``, enables anisotropic moire potentials and 2x2 SPD
       mass tensors (including optional 3-valley Q3 support).
     moire_gvectors: Optional ``(3, 2)`` first-shell reciprocal triad for the
@@ -1682,6 +1707,12 @@ def local_energy(
       include_capacitor=include_capacitor,
       allow_charged_capacitor=allow_charged_capacitor,
       same_charge_valleys=same_charge_valleys,
+      include_gates=include_gates,
+      gate_distance=gate_distance,
+      gate_distance_bottom=gate_distance_bottom,
+      gate_distance_top=gate_distance_top,
+      dielectric_constant_parallel=dielectric_constant_parallel,
+      dielectric_constant_perp=dielectric_constant_perp,
   )
 
   def _e_l(

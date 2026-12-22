@@ -19,6 +19,7 @@ from typing import Any, Optional, Sequence, Tuple, Union
 from ferminet import mcmc
 from ferminet.utils import units
 import jax.numpy as jnp
+import ml_collections
 import numpy as np
 
 Array = Union[np.ndarray, jnp.ndarray] #i.e. either numpy or JAX array
@@ -456,7 +457,7 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
     return cfg
 
   if mcfg is not None and has_sys_uc:
-    le_kwargs = dict(cfg.system.make_local_energy_kwargs)
+    le_kwargs = dict(cfg.system.get('make_local_energy_kwargs') or {})
     is_aniso = _is_anisotropic_moire_config(cfg)
     sc_in_uc = cfg.system.get('supercell_in_unit_cells', True)
     if mcfg.get('supercell_in_unit_cells') is not None:
@@ -538,7 +539,7 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
   # feature_layer_kwargs.
   uc_mat = sys_uc_mat if has_sys_uc else fl_uc_mat
   uc_lat = sys_uc_lat if has_sys_uc else fl_uc_lat
-  le_kwargs = dict(cfg.system.get('make_local_energy_kwargs', {}))
+  le_kwargs = dict(cfg.system.get('make_local_energy_kwargs') or {})
   is_aniso = _is_anisotropic_moire_config(cfg)
   if mcfg is not None:
     if mcfg.primitive_lattice is not None:
@@ -575,6 +576,251 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
     fl_kwargs.pop('unit_cell_matrix', None)
     fl_kwargs.pop('unit_cell_lattice', None)
     cfg.network.make_feature_layer_kwargs = fl_kwargs
+  return cfg
+
+
+_EWALD_GATE_KEYS = (
+    'include_gates',
+    'gate_distance',
+    'gate_distance_bottom',
+    'gate_distance_top',
+)
+_EWALD_ANISO_EPS_KEYS = (
+    'dielectric_constant_parallel',
+    'dielectric_constant_perp',
+)
+
+
+def default_moire_ewald_gate_config() -> dict[str, Any]:
+  """Returns typed ConfigDict defaults for opt-in dual-gate Ewald settings.
+
+  Uses ``ml_collections.config_dict.placeholder(float)`` for optional float
+  fields so ``ml_collections.config_flags`` CLI overrides (including ``=inf``
+  for single-gate limits) work cleanly across all moire config templates while
+  resolving to ``None`` when untouched.
+  """
+  return {
+      'include_gates': False,
+      'gate_distance': ml_collections.config_dict.placeholder(float),
+      'gate_distance_bottom': ml_collections.config_dict.placeholder(float),
+      'gate_distance_top': ml_collections.config_dict.placeholder(float),
+      'dielectric_constant_parallel': ml_collections.config_dict.placeholder(
+          float
+      ),
+      'dielectric_constant_perp': ml_collections.config_dict.placeholder(float),
+  }
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+  """Equality check safe for floats including NaN and inf."""
+  if a == b:
+    return True
+  return (
+      isinstance(a, (float, np.floating))
+      and isinstance(b, (float, np.floating))
+      and math.isnan(float(a))
+      and math.isnan(float(b))
+  )
+
+
+def apply_moire_ewald_gates_config(cfg: Any) -> Any:
+  """Forwards opt-in dual-gate and dielectric-anisotropy settings to Ewald kwargs.
+
+  Reads optional keys on ``cfg.system.moire``:
+    - ``include_gates`` (default ``False``)
+    - ``gate_distance``, ``gate_distance_bottom``, ``gate_distance_top``
+    - ``dielectric_constant_parallel``, ``dielectric_constant_perp``
+
+  Tracks previously auto-populated keys separately from direct user overrides in
+  ``cfg.system.make_local_energy_kwargs`` so:
+    1. Default configs (``include_gates=False`` and isotropic dielectric) remain
+       100% unchanged with no extra keys injected into ``make_local_energy_kwargs``.
+    2. Direct user overrides in ``cfg.system.make_local_energy_kwargs`` are
+       preserved when ``cfg.system.moire`` leaves the high-level options off.
+    3. Re-resolving a config after toggling ``include_gates`` from ``True`` back
+       to ``False``, switching symmetric <-> asymmetric gate distances, or
+       clearing anisotropic permittivities cleanly removes stale auto-populated
+       kwargs (and restores the bilayer Jastrow dielectric).
+    4. Whenever the final resolved ``make_local_energy_kwargs`` specifies both
+       ``dielectric_constant_parallel`` and ``dielectric_constant_perp``,
+       reconciles ``cfg.network.jastrow_kwargs['dielectric_constant']`` with
+       ``sqrt(eps_par * eps_perp)`` for cusp consistency.
+
+  Args:
+    cfg: ``ml_collections.ConfigDict`` for a FermiNet calculation.
+
+  Returns:
+    The updated ``cfg`` (also modified in place).
+  """
+  if cfg is None or 'system' not in cfg or cfg.system is None:
+    return cfg
+
+  mcfg = cfg.system.get('moire') if 'moire' in cfg.system else None
+  raw_le = cfg.system.get('make_local_energy_kwargs')
+  le_kwargs = dict(raw_le) if raw_le is not None else {}
+  le_changed = False
+
+  if mcfg is not None:
+    # --- 1. Dual-gate keys ---
+    include_gates = bool(mcfg.get('include_gates', False))
+    prev_auto_gates_raw = (
+        mcfg.get('_auto_ewald_gates') if '_auto_ewald_gates' in mcfg else None
+    )
+    prev_auto_gates = (
+        dict(prev_auto_gates_raw) if prev_auto_gates_raw is not None else None
+    )
+
+    if include_gates:
+      # Clear any previously auto-populated gate distance keys that have since
+      # been unset on mcfg (e.g. symmetric <-> asymmetric switch).
+      if prev_auto_gates is not None:
+        for k, prev_val in prev_auto_gates.items():
+          if k != 'include_gates' and k in le_kwargs and _values_equal(
+              le_kwargs[k], prev_val
+          ):
+            le_kwargs.pop(k)
+      le_kwargs['include_gates'] = True
+      g_sym = mcfg.get('gate_distance', None)
+      g_bot = mcfg.get('gate_distance_bottom', None)
+      g_top = mcfg.get('gate_distance_top', None)
+      if g_sym is not None or g_bot is not None or g_top is not None:
+        le_kwargs.pop('gate_distance', None)
+        le_kwargs.pop('gate_distance_bottom', None)
+        le_kwargs.pop('gate_distance_top', None)
+        if g_sym is not None:
+          le_kwargs['gate_distance'] = g_sym
+        if g_bot is not None:
+          le_kwargs['gate_distance_bottom'] = g_bot
+        if g_top is not None:
+          le_kwargs['gate_distance_top'] = g_top
+      # train() runs this hook again after resolve(). A distance supplied
+      # only in local-energy kwargs must survive the second pass.
+      new_auto_gates = {
+          k: le_kwargs[k] for k in _EWALD_GATE_KEYS if mcfg.get(k) is not None
+      }
+      with _mutable_cfg(cfg):
+        mcfg['_auto_ewald_gates'] = new_auto_gates
+      le_changed = True
+    elif prev_auto_gates is not None:
+      # Toggled include_gates True -> False: remove only keys that still match
+      # what we previously auto-populated from mcfg.
+      for k, prev_val in prev_auto_gates.items():
+        if k in le_kwargs and _values_equal(le_kwargs[k], prev_val):
+          le_kwargs.pop(k)
+          le_changed = True
+      with _mutable_cfg(cfg):
+        if '_auto_ewald_gates' in mcfg:
+          del mcfg['_auto_ewald_gates']
+
+    # --- 2. Uniaxial anisotropic dielectric keys ---
+    eps_par = mcfg.get('dielectric_constant_parallel', None)
+    eps_perp = mcfg.get('dielectric_constant_perp', None)
+    has_aniso_eps = (eps_par is not None) or (eps_perp is not None)
+    prev_auto_aniso_raw = (
+        mcfg.get('_auto_ewald_aniso_eps')
+        if '_auto_ewald_aniso_eps' in mcfg
+        else None
+    )
+    prev_auto_aniso = (
+        dict(prev_auto_aniso_raw) if prev_auto_aniso_raw is not None else None
+    )
+
+    if has_aniso_eps:
+      le_kwargs['dielectric_constant_parallel'] = eps_par
+      le_kwargs['dielectric_constant_perp'] = eps_perp
+      with _mutable_cfg(cfg):
+        mcfg['_auto_ewald_aniso_eps'] = {
+            'dielectric_constant_parallel': eps_par,
+            'dielectric_constant_perp': eps_perp,
+        }
+      le_changed = True
+    elif prev_auto_aniso is not None:
+      for k, prev_val in prev_auto_aniso.items():
+        if k in le_kwargs and _values_equal(le_kwargs[k], prev_val):
+          le_kwargs.pop(k)
+          le_changed = True
+      with _mutable_cfg(cfg):
+        if '_auto_ewald_aniso_eps' in mcfg:
+          del mcfg['_auto_ewald_aniso_eps']
+
+  if le_changed:
+    with _mutable_cfg(cfg):
+      cfg.system.make_local_energy_kwargs = le_kwargs
+
+  # --- 3. Reconcile bilayer Jastrow dielectric with final resolved Ewald eps ---
+  net_cfg = cfg.get('network') if 'network' in cfg else None
+  if net_cfg is not None:
+    j_kwargs_raw = net_cfg.get('jastrow_kwargs')
+    is_bilayer_jastrow = str(net_cfg.get('jastrow', '')).lower() == 'bilayer'
+    final_eps_par = le_kwargs.get('dielectric_constant_parallel', None)
+    final_eps_perp = le_kwargs.get('dielectric_constant_perp', None)
+    if (
+        final_eps_par is not None
+        and final_eps_perp is not None
+        and not isinstance(final_eps_par, (bool, np.bool_))
+        and not isinstance(final_eps_perp, (bool, np.bool_))
+    ):
+      try:
+        ep_val = float(final_eps_par)
+        ez_val = float(final_eps_perp)
+      except (TypeError, ValueError):
+        ep_val, ez_val = -1.0, -1.0
+      if (
+          math.isfinite(ep_val)
+          and math.isfinite(ez_val)
+          and ep_val > 0.0
+          and ez_val > 0.0
+          and (
+              is_bilayer_jastrow
+              or (
+                  j_kwargs_raw is not None
+                  and 'dielectric_constant' in j_kwargs_raw
+              )
+          )
+      ):
+        eps_eff = float(math.sqrt(ep_val * ez_val))
+        j_kwargs = dict(j_kwargs_raw) if j_kwargs_raw is not None else {}
+        if not _values_equal(j_kwargs.get('dielectric_constant'), eps_eff):
+          with _mutable_cfg(cfg):
+            if mcfg is not None and '_auto_jastrow_eps' not in mcfg:
+              base_j_eps = j_kwargs.get(
+                  'dielectric_constant',
+                  le_kwargs.get(
+                      'dielectric_constant', mcfg.get('dielectric_constant')
+                  ),
+              )
+              if base_j_eps is not None:
+                mcfg['_auto_jastrow_base_eps'] = float(base_j_eps)
+            j_kwargs['dielectric_constant'] = eps_eff
+            net_cfg.jastrow_kwargs = j_kwargs
+            if mcfg is not None:
+              mcfg['_auto_jastrow_eps'] = eps_eff
+    elif mcfg is not None and '_auto_jastrow_eps' in mcfg:
+      auto_j_eps = mcfg.get('_auto_jastrow_eps')
+      base_j_eps = mcfg.get(
+          '_auto_jastrow_base_eps',
+          le_kwargs.get('dielectric_constant', mcfg.get('dielectric_constant')),
+      )
+      # The scalar dielectric may have been changed while clearing the
+      # anisotropic pair. Match the active Hamiltonian for the bilayer cusp.
+      if is_bilayer_jastrow and le_kwargs.get('dielectric_constant') is not None:
+        base_j_eps = le_kwargs['dielectric_constant']
+      with _mutable_cfg(cfg):
+        if (
+            j_kwargs_raw is not None
+            and base_j_eps is not None
+            and _values_equal(
+                j_kwargs_raw.get('dielectric_constant'), auto_j_eps
+            )
+        ):
+          j_kwargs = dict(j_kwargs_raw)
+          j_kwargs['dielectric_constant'] = float(base_j_eps)
+          net_cfg.jastrow_kwargs = j_kwargs
+        if '_auto_jastrow_eps' in mcfg:
+          del mcfg['_auto_jastrow_eps']
+        if '_auto_jastrow_base_eps' in mcfg:
+          del mcfg['_auto_jastrow_base_eps']
+
   return cfg
 
 

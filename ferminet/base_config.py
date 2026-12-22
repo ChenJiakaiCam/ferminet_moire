@@ -460,6 +460,7 @@ def resolve(cfg):
         cfg.system.set_molecule = cfg.system.set_molecule.__name__  # pyrefly: ignore[missing-attribute]
   cfg = moire_geometry.apply_moire_anisotropic_config(cfg)
   cfg = moire_geometry.apply_moire_unit_cell_config(cfg)
+  cfg = moire_geometry.apply_moire_ewald_gates_config(cfg)
   cfg = moire_geometry.apply_moire_energy_scale_config(cfg)
   cfg = cfg.copy_and_resolve_references()
   return cfg

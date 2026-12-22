@@ -716,7 +716,7 @@ def _configure_tmose2_system(
     if not cfg.system.make_local_energy_fn:
       cfg.system.make_local_energy_fn = 'ferminet.moire.hamiltonian.local_energy'
 
-    le_kwargs = dict(cfg.system.make_local_energy_kwargs)
+    le_kwargs = dict(cfg.system.get('make_local_energy_kwargs') or {})
     for stale_key in (
         'moire_gvectors',
         'moire_gvectors_e',
@@ -964,6 +964,7 @@ def get_config() -> ml_collections.ConfigDict:
           'ewald_alpha': None,
           'include_capacitor': False,
           'allow_charged_capacitor': True,
+          **geometry.default_moire_ewald_gate_config(),
       },
       type_safe=False,
   )

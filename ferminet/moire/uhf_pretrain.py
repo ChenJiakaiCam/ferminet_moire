@@ -749,6 +749,12 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
         'ewald_gmax': int(le_kwargs.get('ewald_gmax', 100)),
         'nlatvec': int(le_kwargs.get('nlatvec', 1)),
         'ewald_alpha': le_kwargs.get('ewald_alpha', None),
+        'include_gates': False,
+        'gate_distance': None,
+        'gate_distance_bottom': None,
+        'gate_distance_top': None,
+        'dielectric_constant_parallel': None,
+        'dielectric_constant_perp': None,
         'le_kwargs': le_kwargs,
     }
 
@@ -843,6 +849,31 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
       if prim_raw is not None
       else sim_lat
   )
+  include_gates = bool(
+      le_kwargs.get(
+          'include_gates',
+          mcfg.get('include_gates', False) if mcfg is not None else False,
+      )
+  )
+  gate_distance = le_kwargs.get('gate_distance', None)
+  gate_distance_bottom = le_kwargs.get('gate_distance_bottom', None)
+  gate_distance_top = le_kwargs.get('gate_distance_top', None)
+  if (
+      include_gates
+      and mcfg is not None
+      and gate_distance is None
+      and gate_distance_bottom is None
+      and gate_distance_top is None
+  ):
+    gate_distance = mcfg.get('gate_distance', None)
+    gate_distance_bottom = mcfg.get('gate_distance_bottom', None)
+    gate_distance_top = mcfg.get('gate_distance_top', None)
+  eps_par = le_kwargs.get('dielectric_constant_parallel', None)
+  eps_perp = le_kwargs.get('dielectric_constant_perp', None)
+  if eps_par is None and eps_perp is None and mcfg is not None:
+    eps_par = mcfg.get('dielectric_constant_parallel', None)
+    eps_perp = mcfg.get('dielectric_constant_perp', None)
+
   return {
       'is_moire': True,
       'anisotropic': anisotropic,
@@ -861,6 +892,12 @@ def _extract_hamiltonian_spec_from_cfg(cfg: Any) -> dict[str, Any]:
       'ewald_gmax': int(le_kwargs.get('ewald_gmax', 100)),
       'nlatvec': int(le_kwargs.get('nlatvec', 1)),
       'ewald_alpha': le_kwargs.get('ewald_alpha', None),
+      'include_gates': include_gates,
+      'gate_distance': gate_distance,
+      'gate_distance_bottom': gate_distance_bottom,
+      'gate_distance_top': gate_distance_top,
+      'dielectric_constant_parallel': eps_par,
+      'dielectric_constant_perp': eps_perp,
       'le_kwargs': le_kwargs,
   }
 
@@ -1188,33 +1225,78 @@ def _compute_ewald_self_and_g0_constant_hartree(spec: dict[str, Any]) -> float:
         'Interlayer distance d > 0 is not supported for >2 carrier blocks.'
     )
 
+  include_gates = bool(spec.get('include_gates', False))
+  gate_kwargs = dict(
+      include_gates=include_gates,
+      gate_distance=spec.get('gate_distance', None),
+      gate_distance_bottom=spec.get('gate_distance_bottom', None),
+      gate_distance_top=spec.get('gate_distance_top', None),
+      dielectric_constant_parallel=spec.get(
+          'dielectric_constant_parallel', None
+      ),
+      dielectric_constant_perp=spec.get('dielectric_constant_perp', None),
+  )
+
   x64_prev = jax.config.jax_enable_x64
   jax.config.update('jax_enable_x64', True)
   try:
     ew_1e = moire_ewald.BilayerEwaldSum(
         lattice=spec['sim_lat'],
         nspins=(1, 0),
-        interlayer_distance=0.0,
+        interlayer_distance=d_bohr if include_gates else 0.0,
         dielectric_constant=spec['dielectric_constant'],
         ewald_gmax=spec['ewald_gmax'],
         nlatvec=spec['nlatvec'],
         alpha=spec['ewald_alpha'],
         include_capacitor=False,
         allow_charged_capacitor=True,
+        **gate_kwargs,
     )
     e_self_1e = float(ew_1e.energy(jnp.zeros((2,), dtype=jnp.float64)))
+    if include_gates and d_bohr > 0.0 and n1 > 0 and len(set(block_ids)) <= 2:
+      ew_1h = moire_ewald.BilayerEwaldSum(
+          lattice=spec['sim_lat'],
+          nspins=(0, 1),
+          interlayer_distance=d_bohr,
+          dielectric_constant=spec['dielectric_constant'],
+          ewald_gmax=spec['ewald_gmax'],
+          nlatvec=spec['nlatvec'],
+          alpha=spec['ewald_alpha'],
+          include_capacitor=False,
+          allow_charged_capacitor=True,
+          **gate_kwargs,
+      )
+      e_self_1h = float(ew_1h.energy(jnp.zeros((2,), dtype=jnp.float64)))
+      const_ha = float(n0) * e_self_1e + float(n1) * e_self_1h
+    else:
+      const_ha = float(n_tot) * e_self_1e
   finally:
     jax.config.update('jax_enable_x64', x64_prev)
 
-  const_ha = float(n_tot) * e_self_1e
-  if bool(spec['include_capacitor']) and d_bohr > 0.0 and n0 > 0 and n1 > 0:
-    area = abs(float(np.linalg.det(spec['sim_lat'])))
-    inter_sign = -1.0 if bool(spec['same_charge_valleys']) else 1.0
-    const_ha += (
-        inter_sign
-        * (2.0 * np.pi * d_bohr / (float(spec['dielectric_constant']) * area))
-        * float(n0 * n1)
-    )
+  if bool(spec['include_capacitor']):
+    if include_gates:
+      if len(set(block_ids)) > 2:
+        const_ha += (
+            (0.5 / ew_1e.eps_eff)
+            * ew_1e.g0_cap_ee_factor
+            * float(n_tot**2)
+        )
+      else:
+        inter_charge_sign = 1.0 if bool(spec['same_charge_valleys']) else -1.0
+        const_ha += (1.0 / ew_1e.eps_eff) * (
+            0.5 * ew_1e.g0_cap_ee_factor * float(n0**2)
+            + 0.5 * ew_1e.g0_cap_hh_factor * float(n1**2)
+            + inter_charge_sign * ew_1e.g0_cap_eh_factor * float(n0 * n1)
+        )
+    elif d_bohr > 0.0 and n0 > 0 and n1 > 0:
+      area = abs(float(np.linalg.det(spec['sim_lat'])))
+      inter_sign = -1.0 if bool(spec['same_charge_valleys']) else 1.0
+      d_eff = float(ew_1e.anisotropy_eta * d_bohr)
+      const_ha += (
+          inter_sign
+          * (2.0 * np.pi * d_eff / (ew_1e.eps_eff * area))
+          * float(n0 * n1)
+      )
   return const_ha
 
 
@@ -1370,20 +1452,32 @@ def solve_moire_plane_wave_uhf(
   d_bohr = float(spec['interlayer_distance'])
   inter_charge_sign = +1.0 if bool(spec['same_charge_valleys']) else -1.0
 
-  w_intra_r = np.where(
-      gnorm_r > 1e-12,
-      2.0 * np.pi / (eps_r * np.maximum(gnorm_r, 1e-12)),
-      0.0,
+  w_intra0_r, w_intra1_r, w_inter_unsigned_r = (
+      moire_ewald.dual_gate_fourier_kernels(
+          gnorm_r,
+          interlayer_distance=d_bohr,
+          dielectric_constant=eps_r,
+          include_gates=bool(spec.get('include_gates', False)),
+          gate_distance=spec.get('gate_distance', None),
+          gate_distance_bottom=spec.get('gate_distance_bottom', None),
+          gate_distance_top=spec.get('gate_distance_top', None),
+          dielectric_constant_parallel=spec.get(
+              'dielectric_constant_parallel', None
+          ),
+          dielectric_constant_perp=spec.get('dielectric_constant_perp', None),
+      )
   )
-  w_inter_r = (
-      inter_charge_sign
-      * w_intra_r
-      * (np.exp(-gnorm_r * d_bohr) if d_bohr > 0.0 else 1.0)
-  )
+  w_intra_r = w_intra0_r
+  w_inter_r = inter_charge_sign * w_inter_unsigned_r
   delta_00 = np.zeros((n1, n2), dtype=np.float64)
   delta_00[0, 0] = 1.0 / d_area
   w_intra_real = np.fft.irfft2(
-      w_intra_r * np.fft.rfft2(delta_00), s=(n1, n2)
+      w_intra0_r * np.fft.rfft2(delta_00), s=(n1, n2)
+  )
+  w_intra1_real = (
+      w_intra_real
+      if np.array_equal(w_intra1_r, w_intra0_r)
+      else np.fft.irfft2(w_intra1_r * np.fft.rfft2(delta_00), s=(n1, n2))
   )
 
   v_blocks = _evaluate_block_moire_potentials_on_grid(spec, r_grid)
@@ -1425,7 +1519,13 @@ def solve_moire_plane_wave_uhf(
     nc = grp.size
     ii, jj = np.triu_indices(nc)
     diag_wt = np.where(ii == jj, 0.5, 1.0)
-    fock_pair_specs.append((grp, nc, ii, jj, diag_wt))
+    blk_id = int(orb_blk_arr[grp[0]])
+    w_fock_r = (
+        w_intra1_r
+        if (not use_coplanar_single_hartree and blk_id == 1)
+        else w_intra0_r
+    )
+    fock_pair_specs.append((grp, nc, ii, jj, diag_wt, w_fock_r))
 
   def eval_energy_and_grad(psi: np.ndarray):
     psi_r = np.fft.rfft2(psi, axes=(1, 2))
@@ -1456,11 +1556,11 @@ def solve_moire_plane_wave_uhf(
 
       vh_orb = np.zeros_like(psi)
       if has_blk0:
-        vh0_k = w_intra_r * n0_k + (w_inter_r * n1_k if has_blk1 else 0.0)
+        vh0_k = w_intra0_r * n0_k + (w_inter_r * n1_k if has_blk1 else 0.0)
         vh0 = np.fft.irfft2(vh0_k, s=(n1, n2))
         vh_orb[blk0_mask] = vh0[None, :, :]
       if has_blk1:
-        vh1_k = w_intra_r * n1_k + (w_inter_r * n0_k if has_blk0 else 0.0)
+        vh1_k = w_intra1_r * n1_k + (w_inter_r * n0_k if has_blk0 else 0.0)
         vh1 = np.fft.irfft2(vh1_k, s=(n1, n2))
         vh_orb[blk1_mask] = vh1[None, :, :]
 
@@ -1469,11 +1569,11 @@ def solve_moire_plane_wave_uhf(
 
     e_fock_total = 0.0
     e_fock_offdiag = 0.0
-    for grp, nc, ii, jj, diag_wt in fock_pair_specs:
+    for grp, nc, ii, jj, diag_wt, w_fock_r in fock_pair_specs:
       psi_c = psi[grp]
       rij = psi_c[ii] * psi_c[jj]
       vij = np.fft.irfft2(
-          w_intra_r[None, :, :] * np.fft.rfft2(rij, axes=(1, 2)),
+          w_fock_r[None, :, :] * np.fft.rfft2(rij, axes=(1, 2)),
           s=(n1, n2),
           axes=(1, 2),
       )
@@ -1553,7 +1653,7 @@ def solve_moire_plane_wave_uhf(
           b1_dn,
           v1_grid,
           bias_for_b1,
-          w_intra_real,
+          w_intra1_real,
           r_grid,
           sim_lat,
           rng_loc,

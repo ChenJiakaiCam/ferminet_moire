@@ -164,7 +164,7 @@ def _configure_moire_system(
             mcfg.get('allow_charged_capacitor', False)
         ),
     }
-    local_energy_kwargs = dict(cfg.system.make_local_energy_kwargs)
+    local_energy_kwargs = dict(cfg.system.get('make_local_energy_kwargs') or {})
     local_energy_kwargs.update(local_energy_defaults)
     cfg.system.make_local_energy_kwargs = local_energy_kwargs
     
@@ -299,6 +299,7 @@ def get_config() -> ml_collections.ConfigDict:
       'ewald_alpha': None, # Defaults to 5.0/h_min, which was also used in pyQMC and JaQMC
       'include_capacitor': True,
       'allow_charged_capacitor': True,
+      **geometry.default_moire_ewald_gate_config(),
   })
 
   cfg = _configure_moire_system(cfg)
