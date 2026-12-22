@@ -85,12 +85,19 @@ def make_observable_fns(fns, pmap: bool = True):
     if pmap:
       def mean_fn(params, data, state):
         batch_vals = batch_fn(params, data, state)
-        return constants.pmean(jnp.nanmean(batch_vals, axis=0))
+        mean_vals = jax.tree_util.tree_map(
+            lambda x: jnp.nanmean(x, axis=0), batch_vals
+        )
+        return constants.pmean(mean_vals)
 
       # only return from first device, since pmean makes them all the same
-      return lambda *args: constants.pmap(mean_fn)(*args)[0]
+      return lambda *args: jax.tree_util.tree_map(
+          lambda x: x[0], constants.pmap(mean_fn)(*args)
+      )
     else:
-      return lambda *args: jnp.nanmean(batch_fn(*args), axis=0)
+      return lambda *args: jax.tree_util.tree_map(
+          lambda x: jnp.nanmean(x, axis=0), batch_fn(*args)
+      )
 
   return jax.tree_util.tree_map(transform, fns)
 
@@ -608,6 +615,135 @@ def make_chern_polarization(
     return jnp.stack(rows, axis=0)
 
   return _chern_pol
+
+
+def make_spatial_exchange_parity(
+    signed_network: networks.FermiNetLike,
+    nspins: Tuple[int, ...],
+    ndim: int = 2,
+    species: str = 'both',
+    complex_output: bool = False,
+) -> Callable[
+    [networks.ParamTree, networks.FermiNetData, Optional[DensityState]],
+    dict[str, jnp.ndarray],
+]:
+  """Evaluates exact local opposite-spin spatial exchange parity estimators.
+
+  For a fixed-spin wavefunction ``Psi(R)`` whose opposite-spin electrons occupy
+  channels ``(0, 1)`` with ``(1, 1)`` occupancy and/or whose opposite-spin holes
+  occupy channels ``(2, 3)`` with ``(1, 1)`` occupancy, computes the local
+  exchange estimator ``P_s(R) = Re[Psi(P_s R) / Psi(R)]`` (holding ``spins``
+  fixed) and the corresponding exchange-odd weight estimator
+  ``w_odd,s(R) = (1 - P_s(R)) / 2``, satisfying:
+    - ``E_{|Psi|^2}[P_s(R)] = <Psi|P_s|Psi> / <Psi|Psi>``
+    - ``E_{|Psi|^2}[w_odd,s(R)] = ||(1 - P_s) Psi / 2||^2 / ||Psi||^2``.
+
+  Args:
+    signed_network: Batchless wavefunction callable returning ``(sign, logabs)``
+      (or ``(phase, logabs)`` when ``complex_output=True``).
+    nspins: Particle counts per fermion channel.
+    ndim: Spatial dimension of each particle coordinate (default 2).
+    species: Which opposite-spin species to evaluate: ``'e'`` (channels 0 & 1),
+      ``'h'`` (channels 2 & 3), or ``'both'`` (both e and h).
+    complex_output: Set True when ``signed_network`` returns ``(phase, logabs)``
+      from a complex wavefunction.
+
+  Returns:
+    Observable callable ``(params, data, state=None)`` returning a dict with:
+      - ``{'p_e', 'odd_e'}`` when ``species='e'``,
+      - ``{'p_h', 'odd_h'}`` when ``species='h'``,
+      - ``{'p_e', 'p_h', 'odd_e', 'odd_h'}`` when ``species='both'``.
+  """
+  if isinstance(ndim, bool) or not isinstance(ndim, (int, np.integer)) or int(ndim) < 1:
+    raise ValueError(f'ndim must be a positive integer, got {ndim!r}.')
+  ndim_int = int(ndim)
+
+  if not isinstance(species, str):
+    raise ValueError(
+        f"species must be one of 'e', 'h', or 'both', got {species!r}."
+    )
+  species_norm = species.strip().lower()
+  if species_norm not in ('e', 'h', 'both'):
+    raise ValueError(
+        f"Unknown species={species!r}; expected one of 'e', 'h', or 'both'."
+    )
+
+  counts = []
+  for i, n in enumerate(nspins):
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or int(n) < 0:
+      raise ValueError(
+          f'nspins[{i}] must be a non-negative integer, got {n!r}.'
+      )
+    counts.append(int(n))
+  counts_t = tuple(counts)
+  n_ch = len(counts_t)
+  n_total = sum(counts_t)
+
+  do_e = species_norm in ('e', 'both')
+  do_h = species_norm in ('h', 'both')
+
+  if do_e and not (n_ch in (2, 4, 6) and counts_t[0] == 1 and counts_t[1] == 1):
+    raise ValueError(
+        f"species='{species_norm}' requires electron channels (0, 1) to have "
+        f'(1, 1) occupancy with len(nspins) in (2, 4, 6), got nspins={counts_t}.'
+    )
+  if do_h and not (n_ch in (4, 6) and counts_t[2] == 1 and counts_t[3] == 1):
+    raise ValueError(
+        f"species='{species_norm}' requires hole channels (2, 3) to have "
+        f'(1, 1) occupancy with len(nspins) in (4, 6), got nspins={counts_t}.'
+    )
+
+  e0, e1 = 0, 1
+  h0 = counts_t[0] + counts_t[1] if n_ch >= 4 else 0
+  h1 = h0 + 1
+
+  def _swap_coords(pos: jnp.ndarray, i: int, j: int) -> jnp.ndarray:
+    coords = jnp.reshape(pos, (n_total, ndim_int))
+    swapped = coords.at[i].set(coords[j]).at[j].set(coords[i])
+    return jnp.reshape(swapped, pos.shape)
+
+  def _local_ratio(
+      sign_0: jnp.ndarray,
+      log_0: jnp.ndarray,
+      sign_p: jnp.ndarray,
+      log_p: jnp.ndarray,
+  ) -> jnp.ndarray:
+    exp_diff = jnp.exp(log_p - log_0)
+    if jnp.iscomplexobj(sign_0) or jnp.iscomplexobj(sign_p):
+      return jnp.real(sign_p * jnp.conj(sign_0)) * exp_diff
+    if complex_output:
+      return jnp.cos(sign_p - sign_0) * exp_diff
+    return (sign_0 * sign_p) * exp_diff
+
+  def _exchange_parity_estimator(
+      params: networks.ParamTree,
+      data: networks.FermiNetData,
+      state: Optional[DensityState] = None,
+  ) -> dict[str, jnp.ndarray]:
+    del state
+    sign_0, log_0 = signed_network(
+        params, data.positions, data.spins, data.atoms, data.charges
+    )
+    out: dict[str, jnp.ndarray] = {}
+    if do_e:
+      pos_e = _swap_coords(data.positions, e0, e1)
+      sign_e, log_e = signed_network(
+          params, pos_e, data.spins, data.atoms, data.charges
+      )
+      p_e = _local_ratio(sign_0, log_0, sign_e, log_e)
+      out['p_e'] = p_e
+      out['odd_e'] = 0.5 * (1.0 - p_e)
+    if do_h:
+      pos_h = _swap_coords(data.positions, h0, h1)
+      sign_h, log_h = signed_network(
+          params, pos_h, data.spins, data.atoms, data.charges
+      )
+      p_h = _local_ratio(sign_0, log_0, sign_h, log_h)
+      out['p_h'] = p_h
+      out['odd_h'] = 0.5 * (1.0 - p_h)
+    return out
+
+  return _exchange_parity_estimator
 
 
 def chern_marker_from_polarizations(

@@ -175,6 +175,77 @@ def save(save_path: str,
   return ckpt_filename
 
 
+def _agp_layouts_match(
+    saved: Any,
+    expected: Any,
+    *,
+    rtol: float = 1e-6,
+    atol: float = 1e-9,
+) -> bool:
+  """Recursively compares AGP layout metadata with float tolerance.
+
+  Enforces exact equality on dictionary keys, sequence lengths, strings,
+  booleans, integers, and None, while comparing floating-point scalars with
+  ``np.isclose(..., rtol=rtol, atol=atol, equal_nan=False)`` so tiny cross-BLAS
+  rounding differences in fitted ``pair_gaussians`` do not falsely reject
+  compatible checkpoints.
+  """
+  if isinstance(saved, Mapping) or isinstance(expected, Mapping):
+    if not (isinstance(saved, Mapping) and isinstance(expected, Mapping)):
+      return False
+    if set(saved.keys()) != set(expected.keys()):
+      return False
+    return all(
+        _agp_layouts_match(saved[k], expected[k], rtol=rtol, atol=atol)
+        for k in saved
+    )
+  if isinstance(saved, (list, tuple)) or isinstance(expected, (list, tuple)):
+    if not (
+        isinstance(saved, (list, tuple))
+        and isinstance(expected, (list, tuple))
+    ):
+      return False
+    if len(saved) != len(expected):
+      return False
+    return all(
+        _agp_layouts_match(a, b, rtol=rtol, atol=atol)
+        for a, b in zip(saved, expected)
+    )
+  if isinstance(saved, (bool, np.bool_)) or isinstance(
+      expected, (bool, np.bool_)
+  ):
+    return (
+        isinstance(saved, (bool, np.bool_))
+        and isinstance(expected, (bool, np.bool_))
+        and bool(saved) == bool(expected)
+    )
+  if isinstance(saved, (int, np.integer)) or isinstance(
+      expected, (int, np.integer)
+  ):
+    return (
+        isinstance(saved, (int, np.integer))
+        and isinstance(expected, (int, np.integer))
+        and int(saved) == int(expected)
+    )
+  if isinstance(saved, (float, np.floating)) and isinstance(
+      expected, (float, np.floating)
+  ):
+    return bool(
+        np.isclose(
+            float(saved), float(expected), rtol=rtol, atol=atol, equal_nan=False
+        )
+    )
+  if saved is None or expected is None:
+    return saved is None and expected is None
+  if isinstance(saved, str) or isinstance(expected, str):
+    return (
+        isinstance(saved, str)
+        and isinstance(expected, str)
+        and saved == expected
+    )
+  return type(saved) is type(expected) and bool(saved == expected)
+
+
 def restore(restore_filename: str,
             batch_size: Optional[int] = None,
             *,
@@ -221,7 +292,7 @@ def restore(restore_filename: str,
         )
       if 'agp_layout' in ckpt_data:
         saved = json.loads(ckpt_data['agp_layout'].item())
-        if saved != dict(expected_agp_layout):
+        if not _agp_layouts_match(saved, dict(expected_agp_layout)):
           raise ValueError(
               f'AGP checkpoint layout mismatch: saved {saved}, '
               f'requested {dict(expected_agp_layout)}.'
