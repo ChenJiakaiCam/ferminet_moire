@@ -20,11 +20,53 @@ with Fermionic Neural Networks. arXiv preprint arXiv:2202.05183.
 """
 
 import math
+import operator
 from typing import Any, Optional, Sequence, Tuple
 
 import chex
 from ferminet import networks
 import jax.numpy as jnp
+
+
+def _validate_layer_index(val: Any) -> int:
+  """Validates that a layer index is an integer (not bool) in {0, 1}."""
+  if isinstance(val, bool) or getattr(val, 'dtype', None) == jnp.bool_:
+    raise ValueError(
+        f'channel_layers entries must be integers in {{0, 1}}, got {val!r}.'
+    )
+  try:
+    idx = operator.index(val)
+  except TypeError as exc:
+    raise ValueError(
+        f'channel_layers entries must be integers in {{0, 1}}, got {val!r}.'
+    ) from exc
+  if idx not in (0, 1):
+    raise ValueError(
+        f'channel_layers entries must be integers in {{0, 1}}, got {val!r}.'
+    )
+  return idx
+
+
+def _resolve_channel_layers(
+    channel_layers: Sequence[int],
+    nspins: Optional[Sequence[int]],
+) -> Tuple[int, ...]:
+  """Resolves per-channel or per-block layer indices to length len(nspins)."""
+  if nspins is None:
+    raise ValueError(
+        'nspins must be provided when channel_layers is specified.'
+    )
+  raw = tuple(_validate_layer_index(x) for x in channel_layers)
+  n_ch = len(nspins)
+  if len(raw) == n_ch:
+    return raw
+  if n_ch >= 4 and n_ch % 2 == 0 and len(raw) == n_ch // 2:
+    return tuple(layer for layer in raw for _ in range(2))
+  raise ValueError(
+      'channel_layers must have length equal to len(nspins) '
+      f'({n_ch}) or len(nspins)//2 for even len(nspins) >= 4, '
+      f'got len(channel_layers)={len(raw)} for nspins={nspins}.'
+  )
 
 
 def periodic_norm(metric: jnp.ndarray, scaled_r: jnp.ndarray) -> jnp.ndarray:
@@ -59,6 +101,8 @@ def make_pbc_feature_layer(
     include_r_ae: bool = True,
     interlayer_distance: float = 0.0,
     distance_scale: float = 1.0,
+    channel_layers: Optional[Sequence[int]] = None,
+    smooth_coplanar_r_ee: float = 0.0,
     **kwargs: Any,
 ) -> networks.FeatureLayer:
   """Returns the init and apply functions for periodic features.
@@ -82,12 +126,24 @@ def make_pbc_feature_layer(
         not needed, set cfg.network.make_feature_layer_kwargs['include_r_ae'] =
         False
       interlayer_distance: Optional out-of-plane bilayer separation ``d >= 0``.
-        When positive and ``nspins`` has length 2 or 4, interlayer electron-hole
-        pair distance features use the 3D distance
-        ``sqrt(r_periodic^2 + d^2)``.
+        When positive and ``channel_layers`` is None, requires ``nspins`` of
+        length 2 or 4 and assigns interlayer electron-hole pairs the 3D distance
+        ``sqrt(r_periodic^2 + d^2)``. When ``channel_layers`` is provided, pairs
+        on different sheets use ``sqrt(r_periodic^2 + d^2)``.
       distance_scale: Characteristic length scale (e.g. moire lattice constant
         ``a_M``) by which periodic distance features ``r_ae`` and ``r_ee`` are
         divided so that network distance inputs are dimensionless O(1).
+      channel_layers: Optional sequence of sheet indices in ``{0, 1}`` per
+        channel in ``nspins`` (or per 2-spin carrier block when
+        ``len(nspins) >= 4`` is even and ``len(channel_layers) == len(nspins)//2``).
+        Requires ``nspins`` to be provided.
+      smooth_coplanar_r_ee: Optional smoothing length in Bohr (``>= 0.0``) for
+        coplanar ``r_ee`` distance features. Internally divided by
+        ``distance_scale`` to ``eps = smooth_coplanar_r_ee / distance_scale``,
+        giving ``sqrt(r_ee_sq + eps^2) - eps`` on coplanar pairs so that
+        ``r_ee(0) = 0`` and ``dr_ee/dr|_{r=0} = 0`` (eliminating spurious linear
+        cusps and ``sqrt(0)`` NaNs in AD/``folx``) while leaving interlayer
+        pairs (``z_sq > 0``) exact.
       **kwargs: Unused additional keyword arguments.
   """
 
@@ -114,6 +170,18 @@ def make_pbc_feature_layer(
         f'distance_scale must be finite and positive, got {distance_scale}.'
     )
 
+  smooth_coplanar_r_ee = float(smooth_coplanar_r_ee)
+  if not math.isfinite(smooth_coplanar_r_ee) or smooth_coplanar_r_ee < 0.0:
+    raise ValueError(
+        'smooth_coplanar_r_ee must be finite and >= 0.0, got '
+        f'{smooth_coplanar_r_ee}.'
+    )
+  eps_smooth_sq = (
+      (smooth_coplanar_r_ee / distance_scale) ** 2
+      if smooth_coplanar_r_ee > 0.0
+      else 0.0
+  )
+
   # Calculate reciprocal vectors, factor 2pi omitted:
   # - ae uses primitive_lattice (primitive / moire unit cell)
   # - ee uses lattice (simulation supercell)
@@ -128,7 +196,29 @@ def make_pbc_feature_layer(
   # between all pairs of particles that are on different layers, and 0 between
   # pairs of particles on the same layer
   z_sq = None
-  if interlayer_distance > 0.0 and nspins is not None:
+  if channel_layers is not None:
+    resolved_layers = _resolve_channel_layers(channel_layers, nspins)
+    interlayer_d = float(interlayer_distance)
+    if not math.isfinite(interlayer_d) or interlayer_d < 0.0:
+      raise ValueError(
+          'interlayer_distance must be finite and >= 0.0, got '
+          f'{interlayer_distance}.'
+      )
+    if interlayer_d > 0.0:
+      assert nspins is not None
+      occupied_layers = {
+          layer_c
+          for n_c, layer_c in zip(nspins, resolved_layers)
+          if int(n_c) > 0
+      }
+      if len(occupied_layers) > 1:
+        scaled_d = interlayer_d / distance_scale
+        z_vals = []
+        for n_c, layer_c in zip(nspins, resolved_layers):
+          z_vals.extend([float(layer_c) * scaled_d] * int(n_c))
+        z_part = jnp.asarray(z_vals)
+        z_sq = (z_part[:, None] - z_part[None, :]) ** 2
+  elif interlayer_distance > 0.0 and nspins is not None:
     if len(nspins) == 4:
       n_lower = int(nspins[0]) + int(nspins[1])
     elif len(nspins) == 2:
@@ -181,11 +271,33 @@ def make_pbc_feature_layer(
       # sqrt(r_ij^2 + d^2) where d is the actual interlayer distance
       # Rationale is that firstly the original periodic distance feature Taylor expands to the real distance at small in-plane separation r, and here we preserved that property
       # Secondly this also removes the cusp when two particles on different layers have vanishing in-plane separation
-      r_ee = jnp.sqrt(r_ee_sq + z_sq.astype(r_ee_sq.dtype) + eye) * (
-          1.0 - eye
-      ) 
+      z_sq_typed = z_sq.astype(r_ee_sq.dtype)
+      if smooth_coplanar_r_ee > 0.0:
+        eps_sq_arr = jnp.asarray(eps_smooth_sq, dtype=r_ee_sq.dtype)
+        eps_mat = jnp.where(
+            z_sq_typed == 0,
+            eps_sq_arr,
+            jnp.asarray(0.0, dtype=r_ee_sq.dtype),
+        )
+        offset_mat = jnp.where(
+            z_sq_typed == 0,
+            jnp.sqrt(eps_sq_arr),
+            jnp.asarray(0.0, dtype=r_ee_sq.dtype),
+        )
+        r_ee = (
+            jnp.sqrt(r_ee_sq + z_sq_typed + eps_mat + eye) - offset_mat
+        ) * (1.0 - eye)
+      else:
+        r_ee = jnp.sqrt(r_ee_sq + z_sq_typed + eye) * (1.0 - eye)
     else:
-      r_ee = jnp.sqrt(r_ee_sq + eye) * (1.0 - eye)
+      if smooth_coplanar_r_ee > 0.0:
+        eps_sq_arr = jnp.asarray(eps_smooth_sq, dtype=r_ee_sq.dtype)
+        offset_val = jnp.sqrt(eps_sq_arr)
+        r_ee = (jnp.sqrt(r_ee_sq + eps_sq_arr + eye) - offset_val) * (
+            1.0 - eye
+        )
+      else:
+        r_ee = jnp.sqrt(r_ee_sq + eye) * (1.0 - eye)
 
     if include_r_ae:
       ae_features = jnp.concatenate((r_ae[..., None], ae), axis=2)

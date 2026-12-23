@@ -87,11 +87,13 @@ def carrier_block_counts(nspins: Sequence[int]) -> Tuple[int, ...]:
 
   Supports:
     - 2 fermion channels ``(n_0, n_1)`` -> ``(n_0, n_1)`` (spin-polarized
-      per block), or
+      per block),
+    - 3 fermion channels ``(n_0, n_1, n_2)`` -> ``(n_0, n_1, n_2)`` (3
+      spin-polarized carrier blocks), or
     - Even ``2 * K >= 4`` fermion channels
       ``(n_0_up, n_0_down, ..., n_{K-1}_up, n_{K-1}_down)`` ->
       ``(n_0_up + n_0_down, ..., n_{K-1}_up + n_{K-1}_down)`` (e.g.
-      4 channels -> 2 blocks, 6 channels -> 3 valley blocks).
+      4 channels -> 2 blocks, 6 channels -> 3 valley/species blocks).
 
   Args:
     nspins: Sequence of non-negative integer particle counts per channel.
@@ -100,20 +102,210 @@ def carrier_block_counts(nspins: Sequence[int]) -> Tuple[int, ...]:
     Tuple of total carrier counts per block.
 
   Raises:
-    ValueError: If ``len(nspins)`` is not 2 or an even integer ``>= 4``, or
-      if any entry is invalid or negative.
+    ValueError: If ``len(nspins)`` is not 2, 3, or an even integer ``>= 4``,
+      or if any entry is invalid or negative.
   """
   counts = [validate_nonnegative_int(n, 'nspins entry') for n in nspins]
-  if len(counts) == 2:
-    return (counts[0], counts[1])
+  if len(counts) in (2, 3):
+    return tuple(counts)
   if len(counts) >= 4 and len(counts) % 2 == 0:
     return tuple(
         counts[2 * i] + counts[2 * i + 1] for i in range(len(counts) // 2)
     )
   raise ValueError(
-      'Expected nspins to have length 2 or an even length >= 4 '
-      f'(e.g. 4 channels for 2 blocks or 6 channels for 3 blocks), got {nspins}.'
+      'Expected nspins to have length 2, 3, or an even length >= 4 '
+      '(e.g. 2/3 spin-polarized blocks, 4 channels for 2 blocks, or '
+      f'6 channels for 3 blocks), got {nspins}.'
   )
+
+
+def resolve_carrier_block_electrostatics(
+    nspins: Sequence[int],
+    block_charges: Optional[Sequence[float]] = None,
+    block_layers: Optional[Sequence[int]] = None,
+    same_charge_valleys: bool = False,
+    interlayer_distance: float = 0.0,
+    intralayer: bool = False,
+) -> Tuple[Tuple[float, ...], Tuple[int, ...]]:
+  """Resolves per-block electric charges and sheet indices ``(0 or 1)``.
+
+  Supports:
+    - Legacy 2-block electron-hole or like-charge bilayers/monolayers,
+    - Legacy coplanar like-charge multi-valley systems (``>2`` blocks with
+      ``same_charge_valleys=True`` and ``interlayer_distance=0.0``),
+    - Single-sheet intralayer excitons / polarons (``intralayer=True``), and
+    - General multi-species / two-sheet systems with explicit ``block_charges``
+      and/or ``block_layers`` (e.g. 3-species ``(N+1, N, 1)`` or 6-channel
+      mixed electron/hole probe systems on layers ``(0, 1, 0)``).
+
+  Args:
+    nspins: Sequence of non-negative integer particle counts per channel.
+    block_charges: Optional per-block charge values (finite, non-zero floats).
+    block_layers: Optional per-block sheet indices (integers in ``(0, 1)``).
+    same_charge_valleys: Whether all carrier blocks carry the same charge sign.
+    interlayer_distance: Out-of-plane sheet separation ``d >= 0`` in Bohr.
+    intralayer: If ``True``, places carriers on a single sheet (layer ``0``).
+
+  Returns:
+    Tuple ``(resolved_charges, resolved_layers)`` of length
+    ``len(carrier_block_counts(nspins))``.
+
+  Raises:
+    ValueError: On invalid lengths, charges, layers, or conflicting flags.
+  """
+  block_counts = carrier_block_counts(nspins)
+  n_blocks = len(block_counts)
+
+  if isinstance(interlayer_distance, (bool, np.bool_)):
+    raise ValueError(
+        'interlayer_distance must be a non-negative float, got '
+        f'{interlayer_distance!r}.'
+    )
+  try:
+    d_val = float(interlayer_distance)
+  except (TypeError, ValueError) as exc:
+    raise ValueError(
+        'interlayer_distance must be a non-negative float, got '
+        f'{interlayer_distance!r}.'
+    ) from exc
+  if not math.isfinite(d_val) or d_val < 0.0:
+    raise ValueError(
+        f'interlayer_distance must be finite and >= 0, got '
+        f'{interlayer_distance!r}.'
+    )
+
+  same_charge = bool(same_charge_valleys)
+  is_intralayer = bool(intralayer)
+
+  # Legacy path: preserve exact defaults and negative-validation behavior.
+  if block_charges is None and block_layers is None and not is_intralayer:
+    if n_blocks == 2:
+      charges = (-1.0, -1.0) if same_charge else (-1.0, 1.0)
+      layers = (0, 0) if d_val == 0.0 else (0, 1)
+      return charges, layers
+    if not same_charge or d_val != 0.0:
+      raise ValueError(
+          f'More than 2 carrier blocks (got {n_blocks} blocks from '
+          f'nspins={nspins}) without explicit block_charges/block_layers '
+          f'requires same_charge_valleys=True and interlayer_distance=0.0, '
+          f'got same_charge_valleys={same_charge}, '
+          f'interlayer_distance={d_val}.'
+      )
+    return (-1.0,) * n_blocks, (0,) * n_blocks
+
+  # Intralayer convenience path.
+  if is_intralayer and block_charges is None and block_layers is None:
+    if d_val != 0.0:
+      raise ValueError(
+          'intralayer=True requires interlayer_distance == 0.0 unless '
+          'explicit block_layers are provided.'
+      )
+    if n_blocks == 2:
+      charges = (-1.0, -1.0) if same_charge else (-1.0, 1.0)
+      return charges, (0, 0)
+    if not same_charge:
+      raise ValueError(
+          f'intralayer=True with >2 carrier blocks (got {n_blocks} blocks '
+          f'from nspins={nspins}) requires same_charge_valleys=True or '
+          'explicit block_charges.'
+      )
+    return (-1.0,) * n_blocks, (0,) * n_blocks
+
+  # Explicit block_charges and/or block_layers path.
+  resolved_charges: Optional[Tuple[float, ...]] = None
+  if block_charges is not None:
+    if isinstance(block_charges, (str, bytes)) or not hasattr(
+        block_charges, '__len__'
+    ):
+      raise ValueError(
+          f'block_charges must be a sequence of length {n_blocks}, got '
+          f'{block_charges!r}.'
+      )
+    raw_charges = list(block_charges)
+    if len(raw_charges) != n_blocks:
+      raise ValueError(
+          f'len(block_charges) ({len(raw_charges)}) must equal the number '
+          f'of carrier blocks ({n_blocks}) from nspins={nspins}.'
+      )
+    parsed_charges = []
+    for idx, q in enumerate(raw_charges):
+      if isinstance(q, (bool, np.bool_)):
+        raise ValueError(
+            f'block_charges[{idx}] must be a non-zero finite float, got {q!r}.'
+        )
+      try:
+        qf = float(q)
+      except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f'block_charges[{idx}] must be a non-zero finite float, got {q!r}.'
+        ) from exc
+      if not math.isfinite(qf) or qf == 0.0:
+        raise ValueError(
+            f'block_charges[{idx}] must be finite and non-zero, got {q!r}.'
+        )
+      parsed_charges.append(qf)
+    resolved_charges = tuple(parsed_charges)
+
+  resolved_layers: Optional[Tuple[int, ...]] = None
+  if block_layers is not None:
+    if isinstance(block_layers, (str, bytes)) or not hasattr(
+        block_layers, '__len__'
+    ):
+      raise ValueError(
+          f'block_layers must be a sequence of length {n_blocks}, got '
+          f'{block_layers!r}.'
+      )
+    raw_layers = list(block_layers)
+    if len(raw_layers) != n_blocks:
+      raise ValueError(
+          f'len(block_layers) ({len(raw_layers)}) must equal the number '
+          f'of carrier blocks ({n_blocks}) from nspins={nspins}.'
+      )
+    parsed_layers = []
+    for idx, layer in enumerate(raw_layers):
+      layer_int = validate_nonnegative_int(layer, f'block_layers[{idx}]')
+      if layer_int not in (0, 1):
+        raise ValueError(
+            f'block_layers[{idx}] must be 0 or 1, got {layer!r}.'
+        )
+      parsed_layers.append(layer_int)
+    resolved_layers = tuple(parsed_layers)
+
+  if resolved_charges is None:
+    if n_blocks == 2:
+      resolved_charges = (-1.0, -1.0) if same_charge else (-1.0, 1.0)
+    elif same_charge:
+      resolved_charges = (-1.0,) * n_blocks
+    else:
+      raise ValueError(
+          f'Explicit block_layers with {n_blocks} carrier blocks requires '
+          'explicit block_charges (or same_charge_valleys=True).'
+      )
+
+  if resolved_layers is None:
+    if d_val == 0.0:
+      resolved_layers = (0,) * n_blocks
+    else:
+      raise ValueError(
+          'Explicit block_charges with interlayer_distance > 0 requires '
+          'explicit block_layers.'
+      )
+
+  if same_charge:
+    signs = {1 if q > 0.0 else -1 for q in resolved_charges}
+    if len(signs) > 1:
+      raise ValueError(
+          'same_charge_valleys=True is incompatible with mixed-sign '
+          f'block_charges={resolved_charges}.'
+      )
+
+  if is_intralayer and any(layer != 0 for layer in resolved_layers):
+    raise ValueError(
+        'intralayer=True requires all block_layers to be 0, got '
+        f'block_layers={resolved_layers}.'
+    )
+
+  return resolved_charges, resolved_layers
   
   
 
@@ -473,32 +665,71 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
         supercell_lattice_override=mcfg.supercell_lattice,
         supercell_in_unit_cells=bool(sc_in_uc),
     )
+    raw_lat_e = mcfg.get('moire_lattice_e')
     lat_e = (
         prim_lattice
-        if mcfg.moire_lattice_e is None
-        else validate_lattice_2d(
-            mcfg.moire_lattice_e, name='moire.moire_lattice_e'
-        )
+        if raw_lat_e is None
+        else validate_lattice_2d(raw_lat_e, name='moire.moire_lattice_e')
     )
+    raw_lat_h = mcfg.get('moire_lattice_h')
     lat_h = (
         prim_lattice
-        if mcfg.moire_lattice_h is None
-        else validate_lattice_2d(
-            mcfg.moire_lattice_h, name='moire.moire_lattice_h'
+        if raw_lat_h is None
+        else validate_lattice_2d(raw_lat_h, name='moire.moire_lattice_h')
+    )
+    has_q3_moire = (
+        ('v_q3' in mcfg and mcfg.get('v_q3') is not None)
+        or (
+            'moire_lattice_q3' in mcfg
+            and mcfg.get('moire_lattice_q3') is not None
+        )
+        or ('v_q3' in le_kwargs and le_kwargs.get('v_q3') is not None)
+        or (
+            'moire_lattice_q3' in le_kwargs
+            and le_kwargs.get('moire_lattice_q3') is not None
         )
     )
-    if np.any(np.asarray(mcfg.v_e, dtype=np.float64) != 0.0):
+    lat_q3 = None
+    if has_q3_moire:
+      raw_lat_q3 = (
+          mcfg.get('moire_lattice_q3')
+          if 'moire_lattice_q3' in mcfg
+          else le_kwargs.get('moire_lattice_q3')
+      )
+      lat_q3 = (
+          prim_lattice
+          if raw_lat_q3 is None
+          else validate_lattice_2d(raw_lat_q3, name='moire.moire_lattice_q3')
+      )
+    raw_v_e = mcfg.get('v_e', 0.0)
+    raw_v_h = mcfg.get('v_h', 0.0)
+    if raw_v_e is not None and np.any(
+        np.asarray(raw_v_e, dtype=np.float64) != 0.0
+    ):
       validate_commensurate(lat_e, sim_lattice)
       if is_aniso and le_kwargs.get('moire_gvectors_e') is not None:
         validate_gvectors_commensurate(
             le_kwargs['moire_gvectors_e'], sim_lattice
         )
-    if np.any(np.asarray(mcfg.v_h, dtype=np.float64) != 0.0):
+    if raw_v_h is not None and np.any(
+        np.asarray(raw_v_h, dtype=np.float64) != 0.0
+    ):
       validate_commensurate(lat_h, sim_lattice)
       if is_aniso and le_kwargs.get('moire_gvectors_h') is not None:
         validate_gvectors_commensurate(
             le_kwargs['moire_gvectors_h'], sim_lattice
         )
+    if has_q3_moire:
+      raw_v_q3 = (
+          mcfg.get('v_q3')
+          if ('v_q3' in mcfg and mcfg.get('v_q3') is not None)
+          else le_kwargs.get('v_q3', 0.0)
+      )
+      if raw_v_q3 is not None and np.any(
+          np.asarray(raw_v_q3, dtype=np.float64) != 0.0
+      ):
+        assert lat_q3 is not None
+        validate_commensurate(lat_q3, sim_lattice)
     if is_aniso and le_kwargs.get('fourier_gvectors_e') is not None:
       validate_fourier_gvectors_commensurate(
           le_kwargs['fourier_gvectors_e'], sim_lattice
@@ -524,6 +755,8 @@ def apply_moire_unit_cell_config(cfg: Any) -> Any:
           'moire_lattice_e': lat_e,
           'moire_lattice_h': lat_h,
       })
+      if has_q3_moire:
+        le_kwargs['moire_lattice_q3'] = lat_q3
       cfg.system.make_local_energy_kwargs = le_kwargs
       fl_kwargs['lattice'] = sim_lattice
       fl_kwargs['primitive_lattice'] = unit_lattice
@@ -1658,10 +1891,26 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
       if stashed.get('primitive_lattice_was_none'):
         mcfg.primitive_lattice = None
 
-  raw_v_e = mcfg.v_e if mcfg is not None else le_kwargs.get('v_e', 0.0)
-  raw_v_h = mcfg.v_h if mcfg is not None else le_kwargs.get('v_h', 0.0)
-  raw_phi_e = mcfg.phi_e if mcfg is not None else le_kwargs.get('phi_e', 0.0)
-  raw_phi_h = mcfg.phi_h if mcfg is not None else le_kwargs.get('phi_h', 0.0)
+  raw_v_e = (
+      mcfg.get('v_e', le_kwargs.get('v_e', 0.0))
+      if mcfg is not None
+      else le_kwargs.get('v_e', 0.0)
+  )
+  raw_v_h = (
+      mcfg.get('v_h', le_kwargs.get('v_h', 0.0))
+      if mcfg is not None
+      else le_kwargs.get('v_h', 0.0)
+  )
+  raw_phi_e = (
+      mcfg.get('phi_e', le_kwargs.get('phi_e', 0.0))
+      if mcfg is not None
+      else le_kwargs.get('phi_e', 0.0)
+  )
+  raw_phi_h = (
+      mcfg.get('phi_h', le_kwargs.get('phi_h', 0.0))
+      if mcfg is not None
+      else le_kwargs.get('phi_h', 0.0)
+  )
 
   v_e = _normalize_aniso_harmonic_param(raw_v_e, 'v_e')
   v_h = _normalize_aniso_harmonic_param(raw_v_h, 'v_h')
@@ -1700,22 +1949,26 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
     raise ValueError('Specify either fourier_const_h or fourier_const_q2, not both.')
   mass_tensor_q3 = _extract_aniso_mass_tensor_q3(mcfg, sys_cfg, le_kwargs)
   raw_electrons = sys_cfg.get('electrons')
-  has_six_channel_electrons = (
-      raw_electrons is not None and len(tuple(raw_electrons)) == 6
+  has_three_block_electrons = (
+      raw_electrons is not None and len(tuple(raw_electrons)) in (3, 6)
+  )
+  has_explicit_block_charges = (
+      (mcfg is not None and mcfg.get('block_charges') is not None)
+      or le_kwargs.get('block_charges') is not None
   )
   use_q3_keys = (
       fg_q3 is not None
       or mass_tensor_q3 is not None
       or fc_q3 != 0.0
       or bool(mcfg is not None and mcfg.get('three_valley', False))
-      or has_six_channel_electrons
+      or has_three_block_electrons
   )
   use_q2_keys = (
       fg_q2 is not None
       or _lookup_aniso_field('mass_tensor_q2', mcfg, sys_cfg, le_kwargs) is not None
       or bool(le_kwargs.get('same_charge_valleys', False))
       or bool(mcfg is not None and mcfg.get('two_valley', False))
-      or (use_q3_keys and fg_h_only is None)
+      or (use_q3_keys and fg_h_only is None and not has_explicit_block_charges)
   )
   fg_h = fg_q2 if fg_q2 is not None else fg_h_only
   fa_h = fa_q2 if fg_q2 is not None else fa_h_only
@@ -1915,6 +2168,12 @@ def apply_moire_anisotropic_config(cfg: Any) -> Any:
         raw_mq3 = mcfg.get('mass_q3')
       if raw_mq3 is None:
         raw_mq3 = le_kwargs.get('mass_q3')
+      if raw_mq3 is None and has_explicit_block_charges:
+        raise ValueError(
+            'When block_charges is specified for a 3-block system, mass_q3 '
+            '(or 3/6-element masses or mass_tensor_q3) must be provided '
+            'explicitly.'
+        )
       eff_mass_q3 = (
           effective_scalar_mass(raw_mq3, 'mass_q3')
           if raw_mq3 is not None
@@ -2238,8 +2497,16 @@ def resolve_moire_energy_scale(cfg: Any) -> float:
         masses=masses,
     )
 
-  raw_v_e = mcfg.v_e if mcfg is not None else le_kwargs.get('v_e', 0.0)
-  raw_v_h = mcfg.v_h if mcfg is not None else le_kwargs.get('v_h', 0.0)
+  raw_v_e = (
+      mcfg.get('v_e', le_kwargs.get('v_e', 0.0))
+      if mcfg is not None
+      else le_kwargs.get('v_e', 0.0)
+  )
+  raw_v_h = (
+      mcfg.get('v_h', le_kwargs.get('v_h', 0.0))
+      if mcfg is not None
+      else le_kwargs.get('v_h', 0.0)
+  )
   fg_e, fa_e, _ = _resolve_fourier_layer_from_config(
       'e', mcfg, sys_cfg, le_kwargs
   )

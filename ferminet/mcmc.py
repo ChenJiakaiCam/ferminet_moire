@@ -285,7 +285,9 @@ def mh_update(
   key, subkey = jax.random.split(key)
   x1 = data.positions
   if atoms is None:  # symmetric proposal, same stddev everywhere
-    x2 = x1 + stddev * jax.random.normal(subkey, shape=x1.shape)  # proposal
+    x2 = x1 + jnp.asarray(stddev, x1.dtype) * jax.random.normal(
+        subkey, shape=x1.shape, dtype=x1.dtype
+    )
     x2 = map_to_cell(x2)
     lp_2 = 2.0 * f(
         params, x2, data.spins, data.atoms, data.charges
@@ -369,7 +371,9 @@ def mh_block_update(
   ii = i % blocks
   if atoms is None:  # symmetric prop, same stddev everywhere
     x2 = x1.at[:, ii].add(
-        stddev * jax.random.normal(subkey, shape=x1[:, ii].shape))
+        jnp.asarray(stddev, x1.dtype)
+        * jax.random.normal(subkey, shape=x1[:, ii].shape, dtype=x1.dtype)
+    )
     x2 = jnp.reshape(x2, [batch_size, -1])
     x2 = map_to_cell(x2)
     if pad > 0:
@@ -432,6 +436,245 @@ def _resolve_layer_counts(
   if len(counts) == 2:
     return counts[0], counts[1]
   return 0, 0
+
+
+def _as_nonneg_int(val: Any, name: str) -> int:
+  """Validates that `val` is a non-negative integer (rejecting bool/float)."""
+  if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+    raise ValueError(f'{name} must be a non-negative integer, got {val!r}.')
+  ival = int(val)
+  if ival < 0:
+    raise ValueError(f'{name} must be a non-negative integer, got {val!r}.')
+  return ival
+
+
+def _resolve_eh_counts(
+    nspins: Sequence[int] | None,
+    layer_counts: tuple[int, int] | None = None,
+    n_electrons: int | None = None,
+) -> tuple[int, int]:
+  """Resolves (n_electrons, n_holes) for 2-, 3-, 4-, and 6-channel systems.
+
+  Particles are ordered `[electrons (0..n_e-1), holes (n_e..n_e+n_h-1)]`.
+  Supports:
+    - Explicit `layer_counts=(n_e, n_h)`
+    - Explicit `n_electrons` (with `nspins` or `layer_counts` giving total)
+    - 2-channel `nspins`: `(nspins[0], nspins[1])`
+    - 3-channel `nspins`: `(nspins[0], nspins[1] + nspins[2])`
+    - 4-channel `nspins`: `(nspins[0] + nspins[1], nspins[2] + nspins[3])`
+    - 6-channel `nspins`: `(nspins[0] + nspins[1], sum(nspins[2:]))`
+  """
+  counts: list[int] | None = None
+  if nspins is not None:
+    counts = [_as_nonneg_int(n, 'nspins entry') for n in nspins]
+
+  if layer_counts is not None:
+    if len(layer_counts) != 2:
+      raise ValueError(
+          f'layer_counts must have length 2 (n_e, n_h), got {layer_counts}.'
+      )
+    n_e = _as_nonneg_int(layer_counts[0], 'layer_counts[0]')
+    n_h = _as_nonneg_int(layer_counts[1], 'layer_counts[1]')
+    if n_electrons is not None:
+      n_e_exp = _as_nonneg_int(n_electrons, 'n_electrons')
+      if n_e_exp != n_e:
+        raise ValueError(
+            f'Conflicting n_electrons ({n_e_exp}) and layer_counts[0] ({n_e}).'
+        )
+    return n_e, n_h
+
+  if n_electrons is not None:
+    n_e = _as_nonneg_int(n_electrons, 'n_electrons')
+    if counts is None:
+      raise ValueError(
+          'n_electrons requires either nspins or layer_counts to determine '
+          'n_holes.'
+      )
+    total = sum(counts)
+    if n_e > total:
+      raise ValueError(
+          f'n_electrons ({n_e}) cannot exceed sum(nspins) ({total}).'
+      )
+    return n_e, total - n_e
+
+  if counts is None:
+    return 0, 0
+  if len(counts) == 2:
+    return counts[0], counts[1]
+  if len(counts) == 3:
+    return counts[0], counts[1] + counts[2]
+  if len(counts) == 4:
+    return counts[0] + counts[1], counts[2] + counts[3]
+  if len(counts) == 6:
+    return counts[0] + counts[1], sum(counts[2:])
+  return 0, 0
+
+
+_PAIR_SELECT_EPS_FLOOR = 1e-6
+
+
+def _resolve_pair_select_ell_sq(
+    n_e: int,
+    n_h: int,
+    pair_select_radius: float = 0.0,
+    pair_select_radii: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    nspins: Sequence[int] | None = None,
+) -> np.ndarray | jnp.ndarray:
+  """Resolves the `(n_e, n_h)` squared pair-selection length-scale matrix `ell_sq`."""
+  if n_e <= 0 or n_h <= 0:
+    raise ValueError(
+        f'Multiscale pair moves require n_e > 0 and n_h > 0, got ({n_e}, {n_h}).'
+    )
+  if pair_select_radii is not None:
+    if isinstance(pair_select_radii, jax.core.Tracer):
+      arr = jnp.asarray(pair_select_radii)
+      if arr.ndim == 0:
+        return jnp.full((n_e, n_h), arr**2)
+      if arr.ndim == 2 and arr.shape == (n_e, n_h):
+        return arr**2
+      if arr.ndim == 1 and arr.shape == (n_h,):
+        return jnp.broadcast_to((arr**2)[None, :], (n_e, n_h))
+      if arr.ndim == 1 and arr.shape == (1,):
+        return jnp.full((n_e, n_h), arr[0] ** 2)
+      raise ValueError(
+          f'pair_select_radii tracer must have shape (), (1,), ({n_h},), or '
+          f'({n_e}, {n_h}), got {arr.shape}.'
+      )
+    arr_np = np.asarray(pair_select_radii, dtype=np.float64)
+    if arr_np.size == 0 or not np.all(np.isfinite(arr_np)) or np.any(arr_np <= 0.0):
+      raise ValueError(
+          f'pair_select_radii must contain finite positive values, got '
+          f'{pair_select_radii!r}.'
+      )
+    if arr_np.ndim == 0:
+      radii_2d = np.full((n_e, n_h), float(arr_np), dtype=np.float64)
+    elif arr_np.ndim == 2:
+      if arr_np.shape != (n_e, n_h):
+        raise ValueError(
+            f'2D pair_select_radii must have shape ({n_e}, {n_h}), got '
+            f'{arr_np.shape}.'
+        )
+      radii_2d = arr_np
+    elif arr_np.ndim == 1:
+      if arr_np.shape == (1,):
+        radii_2d = np.full((n_e, n_h), float(arr_np[0]), dtype=np.float64)
+      else:
+        matched_channel_spec = False
+        if nspins is not None:
+          counts = [_as_nonneg_int(c, 'nspins entry') for c in nspins]
+          if len(counts) == 3 and counts[1] + counts[2] == n_h and len(arr_np) == 2:
+            h_rad = np.concatenate([
+                np.full(counts[1], arr_np[0], dtype=np.float64),
+                np.full(counts[2], arr_np[1], dtype=np.float64),
+            ])
+            radii_2d = np.broadcast_to(h_rad[None, :], (n_e, n_h)).copy()
+            matched_channel_spec = True
+          elif len(counts) == 4 and counts[2] + counts[3] == n_h and len(arr_np) == 2:
+            h_rad = np.concatenate([
+                np.full(counts[2], arr_np[0], dtype=np.float64),
+                np.full(counts[3], arr_np[1], dtype=np.float64),
+            ])
+            radii_2d = np.broadcast_to(h_rad[None, :], (n_e, n_h)).copy()
+            matched_channel_spec = True
+          elif len(counts) == 6 and sum(counts[2:]) == n_h and len(arr_np) == 4:
+            h_rad = np.concatenate([
+                np.full(counts[2 + k], arr_np[k], dtype=np.float64)
+                for k in range(4)
+            ])
+            radii_2d = np.broadcast_to(h_rad[None, :], (n_e, n_h)).copy()
+            matched_channel_spec = True
+          elif len(counts) == 6 and sum(counts[2:]) == n_h and len(arr_np) == 2:
+            h_rad = np.concatenate([
+                np.full(counts[2] + counts[3], arr_np[0], dtype=np.float64),
+                np.full(counts[4] + counts[5], arr_np[1], dtype=np.float64),
+            ])
+            radii_2d = np.broadcast_to(h_rad[None, :], (n_e, n_h)).copy()
+            matched_channel_spec = True
+        if not matched_channel_spec:
+          if arr_np.shape == (n_h,):
+            radii_2d = np.broadcast_to(arr_np[None, :], (n_e, n_h)).copy()
+          elif nspins is not None:
+            raise ValueError(
+                f'1D pair_select_radii length {len(arr_np)} does not match '
+                f'n_h={n_h} or hole channels of nspins={nspins}.'
+            )
+          else:
+            raise ValueError(
+                f'1D pair_select_radii must have length n_h={n_h} (or 1), got '
+                f'{len(arr_np)}.'
+            )
+    else:
+      raise ValueError(
+          f'pair_select_radii must be scalar, 1D, or 2D, got ndim={arr_np.ndim}.'
+      )
+    return radii_2d**2
+
+  r = float(pair_select_radius)
+  if not np.isfinite(r) or r <= 0.0:
+    raise ValueError(
+        'pair_select_radius must be finite and > 0 when pair_select_radii is '
+        f'None, got {pair_select_radius!r}.'
+    )
+  return np.full((n_e, n_h), r**2, dtype=np.float64)
+
+
+def _resolve_pair_rel_alpha(
+    n_e: int,
+    n_h: int,
+    particle_masses: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    nspins: Sequence[int] | None = None,
+) -> np.ndarray | jnp.ndarray:
+  """Resolves fixed mass-weighted shift matrix `alpha[i, j] = m_h[j]/(m_e[i]+m_h[j])`."""
+  if n_e <= 0 or n_h <= 0:
+    raise ValueError(
+        f'Multiscale pair moves require n_e > 0 and n_h > 0, got ({n_e}, {n_h}).'
+    )
+  if particle_masses is None:
+    return np.full((n_e, n_h), 0.5, dtype=np.float64)
+  if isinstance(particle_masses, jax.core.Tracer):
+    m_arr = jnp.asarray(particle_masses)
+    if m_arr.ndim == 1 and m_arr.shape == (n_e + n_h,):
+      m_e = m_arr[:n_e]
+      m_h = m_arr[n_e:]
+    elif m_arr.ndim == 1 and m_arr.shape == (2,):
+      m_e = jnp.full((n_e,), m_arr[0])
+      m_h = jnp.full((n_h,), m_arr[1])
+    else:
+      raise ValueError(
+          f'particle_masses tracer must have shape ({n_e + n_h},) or (2,), got '
+          f'{m_arr.shape}.'
+      )
+    return m_h[None, :] / (m_e[:, None] + m_h[None, :])
+
+  m_np = np.asarray(particle_masses, dtype=np.float64)
+  if m_np.ndim != 1 or m_np.size == 0 or not np.all(np.isfinite(m_np)) or np.any(m_np <= 0.0):
+    raise ValueError(
+        f'particle_masses must be a 1D sequence of finite positive values, got '
+        f'{particle_masses!r}.'
+    )
+  if (
+      nspins is not None
+      and len(m_np) == len(nspins)
+      and sum(_as_nonneg_int(c, 'nspins entry') for c in nspins) == n_e + n_h
+  ):
+    expanded = np.concatenate([
+        np.full(_as_nonneg_int(c, 'nspins entry'), float(m), dtype=np.float64)
+        for c, m in zip(nspins, m_np)
+    ])
+    m_e_np = expanded[:n_e]
+    m_h_np = expanded[n_e:]
+  elif len(m_np) == n_e + n_h:
+    m_e_np = m_np[:n_e]
+    m_h_np = m_np[n_e:]
+  elif len(m_np) == 2:
+    m_e_np = np.full((n_e,), float(m_np[0]), dtype=np.float64)
+    m_h_np = np.full((n_h,), float(m_np[1]), dtype=np.float64)
+  else:
+    raise ValueError(
+        f'particle_masses length ({len(m_np)}) must equal n_e + n_h '
+        f'({n_e + n_h}), len(nspins), or 2.'
+    )
+  return m_h_np[None, :] / (m_e_np[:, None] + m_h_np[None, :])
 
 
 def _lll_reduced_basis(lattice: np.ndarray, delta: float = 0.75) -> np.ndarray:  # lattice is the simulation cell lattice vectors
@@ -1284,6 +1527,435 @@ def mh_pair_update(
   return out[:4]
 
 
+def _smooth_pair_weights(
+    pos_e: jnp.ndarray,
+    pos_h: jnp.ndarray,
+    ell_sq: jnp.ndarray,
+    dist_sq_fn: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray],
+    eps_floor: float = _PAIR_SELECT_EPS_FLOOR,
+) -> jnp.ndarray:
+  """Computes strictly positive smooth pair-selection weights `(batch, n_e, n_h)`."""
+  dist_sq = dist_sq_fn(pos_e, pos_h)
+  eps = jnp.asarray(eps_floor, dtype=pos_e.dtype)
+  return jnp.exp(-0.5 * dist_sq / ell_sq[None, :, :]) + eps
+
+
+def _unpaired_carrier_weights(
+    pos_e: jnp.ndarray,
+    pos_h: jnp.ndarray,
+    ell_sq: jnp.ndarray,
+    dist_sq_fn: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray],
+    unpaired_bias: float = 10.0,
+) -> jnp.ndarray:
+  """Computes strictly positive unpaired selection weights `(batch, n_e + n_h)`."""
+  dist_sq = dist_sq_fn(pos_e, pos_h)
+  k_mat = jnp.exp(-0.5 * dist_sq / ell_sq[None, :, :])
+  s_e = jnp.sum(k_mat, axis=-1)
+  s_h = jnp.sum(k_mat, axis=-2)
+  s_all = jnp.concatenate([s_e, s_h], axis=-1)
+  gamma = jnp.asarray(unpaired_bias, dtype=pos_e.dtype)
+  return 1.0 / (1.0 + gamma * s_all)
+
+
+def mh_pair_relative_update(
+    params: networks.ParamTree,
+    f: networks.LogFermiNetLike | Callable[..., jnp.ndarray],
+    data: networks.FermiNetData,
+    key: chex.PRNGKey,
+    lp_1: Any,
+    num_accepts: Any,
+    stddev: float | jnp.ndarray = 0.02,
+    atoms: Any = None,
+    ndim: int = 2,
+    map_to_cell: Callable[[jnp.ndarray], jnp.ndarray] = lambda x: x,
+    layer_counts: tuple[int, int] = (0, 0),
+    pair_select_radius: float = 0.0,
+    pair_select_radii: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    dist_sq_fn: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray] | None = None,
+    particle_masses: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    nspins: Sequence[int] | None = None,
+    ell_sq: jnp.ndarray | np.ndarray | None = None,
+    rel_alpha: jnp.ndarray | np.ndarray | None = None,
+    eps_floor: float = _PAIR_SELECT_EPS_FLOOR,
+) -> tuple[
+    networks.FermiNetData, chex.PRNGKey, jnp.ndarray, jnp.ndarray, jnp.ndarray
+]:
+  """Performs one exact-detailed-balance COM-preserving relative (e, h) pair move.
+
+  Selects one pair `(i*, j*) ~ p_pair(i, j | X)` proportional to
+  `w_{ij}(X) = exp(-d^2_{ij}(X) / (2 * ell_{ij}^2)) + eps_floor` and shifts
+  `r_e[i*] -> wrap(r_e[i*] + alpha_{i*j*} * delta_r)` and
+  `r_h[j*] -> wrap(r_h[j*] - (1 - alpha_{i*j*}) * delta_r)` with
+  `delta_r ~ N(0, stddev^2 I_ndim)`, leaving all other particles unchanged.
+  Includes the exact Hastings log-ratio `log p_pair(i*, j* | X') - log p_pair(i*, j* | X)`.
+
+  Returns:
+    `(new_data, key, lp_new, num_accepts, mode_acc_count)`.
+  """
+  if atoms is not None:
+    raise NotImplementedError(
+        'Asymmetric nuclear-distance scaling is not supported for multiscale '
+        'pair moves.'
+    )
+  if layer_counts == (0, 0) and nspins is not None:
+    n_e, n_h = _resolve_eh_counts(nspins, None)
+  else:
+    n_e, n_h = int(layer_counts[0]), int(layer_counts[1])
+  if n_e <= 0 or n_h <= 0:
+    raise ValueError(
+        f'mh_pair_relative_update requires n_e > 0 and n_h > 0, got ({n_e}, {n_h}).'
+    )
+  eps_val = float(eps_floor)
+  if not np.isfinite(eps_val) or eps_val <= 0.0:
+    raise ValueError(f'eps_floor must be finite and positive, got {eps_floor!r}.')
+  if dist_sq_fn is None:
+    dist_sq_fn = _make_minimum_image_dist_sq_fn(None)
+
+  resolved_ell_sq = (
+      ell_sq
+      if ell_sq is not None
+      else _resolve_pair_select_ell_sq(
+          n_e,
+          n_h,
+          pair_select_radius=pair_select_radius,
+          pair_select_radii=pair_select_radii,
+          nspins=nspins,
+      )
+  )
+  resolved_alpha = (
+      rel_alpha
+      if rel_alpha is not None
+      else _resolve_pair_rel_alpha(
+          n_e, n_h, particle_masses=particle_masses, nspins=nspins
+      )
+  )
+
+  x1 = data.positions
+  batch_size = x1.shape[0]
+  nelec = n_e + n_h
+  if x1.shape[1] % (nelec * ndim) != 0:
+    raise ValueError(
+        f'Position width {x1.shape[1]} is not divisible by nelec*ndim = '
+        f'{nelec * ndim}.'
+    )
+  num_states = x1.shape[1] // (nelec * ndim)
+  total_states = batch_size * num_states
+
+  key, subkey_pair, subkey_disp, subkey_acc = jax.random.split(key, 4)
+  pos_1 = jnp.reshape(x1, [total_states, nelec, ndim])
+  pos_e_1 = pos_1[:, :n_e, :]
+  pos_h_1 = pos_1[:, n_e:, :]
+  ell_sq_arr = jnp.asarray(resolved_ell_sq, dtype=pos_1.dtype)
+  alpha_arr = jnp.asarray(resolved_alpha, dtype=pos_1.dtype)
+
+  w_1 = _smooth_pair_weights(pos_e_1, pos_h_1, ell_sq_arr, dist_sq_fn, eps_val)
+  w_1_flat = jnp.reshape(w_1, [total_states, n_e * n_h])
+  flat_idx = jax.random.categorical(subkey_pair, jnp.log(w_1_flat), axis=-1)
+  chosen_e = flat_idx // n_h
+  chosen_h = flat_idx % n_h
+  w_sel_1 = jnp.take_along_axis(w_1_flat, flat_idx[:, None], axis=-1)[:, 0]
+  z_1 = jnp.sum(w_1_flat, axis=-1)
+  log_p_fwd = jnp.log(w_sel_1) - jnp.log(z_1)
+
+  alpha_sel = jnp.reshape(alpha_arr, [n_e * n_h])[flat_idx]
+  delta_r = jnp.asarray(stddev, dtype=pos_1.dtype) * jax.random.normal(
+      subkey_disp, shape=(total_states, ndim), dtype=pos_1.dtype
+  )
+  e_mask = jnp.arange(n_e, dtype=chosen_e.dtype)[None, :] == chosen_e[:, None]
+  h_mask = jnp.arange(n_h, dtype=chosen_h.dtype)[None, :] == chosen_h[:, None]
+  shift_e = (alpha_sel[:, None] * delta_r)[:, None, :]
+  shift_h = (-(1.0 - alpha_sel[:, None]) * delta_r)[:, None, :]
+
+  pos_e_2 = pos_e_1 + jnp.where(e_mask[..., None], shift_e, 0.0)
+  pos_h_2 = pos_h_1 + jnp.where(h_mask[..., None], shift_h, 0.0)
+  pos_2 = jnp.concatenate([pos_e_2, pos_h_2], axis=1)
+  x2_wrapped = map_to_cell(jnp.reshape(pos_2, [batch_size, -1]))
+  pos_2_wrapped = jnp.reshape(x2_wrapped, [total_states, nelec, ndim])
+
+  # Preserve unselected particles bit-for-bit to avoid re-wrapping roundoff.
+  pos_e_2_w = jnp.where(e_mask[..., None], pos_2_wrapped[:, :n_e, :], pos_e_1)
+  pos_h_2_w = jnp.where(h_mask[..., None], pos_2_wrapped[:, n_e:, :], pos_h_1)
+  x2 = jnp.reshape(
+      jnp.concatenate([pos_e_2_w, pos_h_2_w], axis=1), [batch_size, -1]
+  )
+
+  w_2 = _smooth_pair_weights(pos_e_2_w, pos_h_2_w, ell_sq_arr, dist_sq_fn, eps_val)
+  w_2_flat = jnp.reshape(w_2, [total_states, n_e * n_h])
+  w_sel_2 = jnp.take_along_axis(w_2_flat, flat_idx[:, None], axis=-1)[:, 0]
+  z_2 = jnp.sum(w_2_flat, axis=-1)
+  log_p_rev = jnp.log(w_sel_2) - jnp.log(z_2)
+  log_hastings = jnp.sum(
+      jnp.reshape(log_p_rev - log_p_fwd, [batch_size, num_states]), axis=-1
+  )
+
+  lp_2 = 2.0 * f(params, x2, data.spins, data.atoms, data.charges)
+  ratio = (lp_2 - lp_1) + jnp.asarray(log_hastings, dtype=lp_2.dtype)
+  rnd = jnp.log(jax.random.uniform(subkey_acc, shape=ratio.shape, dtype=ratio.dtype))
+  cond = ratio > rnd
+  x_new = jnp.where(cond[..., None], x2, x1)
+  lp_new = jnp.where(cond, lp_2, lp_1)
+  mode_acc = jnp.sum(cond).astype(jnp.float32)
+  num_accepts = num_accepts + mode_acc
+  new_data = networks.FermiNetData(**(dict(data) | {'positions': x_new}))  # type: ignore[arg-type]  # pyrefly: ignore[no-matching-overload]
+  return new_data, key, lp_new, num_accepts, mode_acc
+
+
+def mh_pair_com_update(
+    params: networks.ParamTree,
+    f: networks.LogFermiNetLike | Callable[..., jnp.ndarray],
+    data: networks.FermiNetData,
+    key: chex.PRNGKey,
+    lp_1: Any,
+    num_accepts: Any,
+    stddev: float | jnp.ndarray = 0.02,
+    atoms: Any = None,
+    ndim: int = 2,
+    map_to_cell: Callable[[jnp.ndarray], jnp.ndarray] = lambda x: x,
+    layer_counts: tuple[int, int] = (0, 0),
+    pair_select_radius: float = 0.0,
+    pair_select_radii: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    dist_sq_fn: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray] | None = None,
+    nspins: Sequence[int] | None = None,
+    ell_sq: jnp.ndarray | np.ndarray | None = None,
+    eps_floor: float = _PAIR_SELECT_EPS_FLOOR,
+) -> tuple[
+    networks.FermiNetData, chex.PRNGKey, jnp.ndarray, jnp.ndarray, jnp.ndarray
+]:
+  """Performs one exact-detailed-balance rigid center-of-mass (e, h) pair move.
+
+  Selects one pair `(i*, j*) ~ p_pair(i, j | X)` proportional to
+  `w_{ij}(X) = exp(-d^2_{ij}(X) / (2 * ell_{ij}^2)) + eps_floor` and translates
+  both `r_e[i*] -> wrap(r_e[i*] + delta_R)` and `r_h[j*] -> wrap(r_h[j*] + delta_R)`
+  with `delta_R ~ N(0, stddev^2 I_ndim)`, leaving all other particles unchanged.
+  Includes the exact Hastings log-ratio `log p_pair(i*, j* | X') - log p_pair(i*, j* | X)`
+  explicitly recomputed from `X'`.
+
+  Returns:
+    `(new_data, key, lp_new, num_accepts, mode_acc_count)`.
+  """
+  if atoms is not None:
+    raise NotImplementedError(
+        'Asymmetric nuclear-distance scaling is not supported for multiscale '
+        'pair moves.'
+    )
+  if layer_counts == (0, 0) and nspins is not None:
+    n_e, n_h = _resolve_eh_counts(nspins, None)
+  else:
+    n_e, n_h = int(layer_counts[0]), int(layer_counts[1])
+  if n_e <= 0 or n_h <= 0:
+    raise ValueError(
+        f'mh_pair_com_update requires n_e > 0 and n_h > 0, got ({n_e}, {n_h}).'
+    )
+  eps_val = float(eps_floor)
+  if not np.isfinite(eps_val) or eps_val <= 0.0:
+    raise ValueError(f'eps_floor must be finite and positive, got {eps_floor!r}.')
+  if dist_sq_fn is None:
+    dist_sq_fn = _make_minimum_image_dist_sq_fn(None)
+
+  resolved_ell_sq = (
+      ell_sq
+      if ell_sq is not None
+      else _resolve_pair_select_ell_sq(
+          n_e,
+          n_h,
+          pair_select_radius=pair_select_radius,
+          pair_select_radii=pair_select_radii,
+          nspins=nspins,
+      )
+  )
+
+  x1 = data.positions
+  batch_size = x1.shape[0]
+  nelec = n_e + n_h
+  if x1.shape[1] % (nelec * ndim) != 0:
+    raise ValueError(
+        f'Position width {x1.shape[1]} is not divisible by nelec*ndim = '
+        f'{nelec * ndim}.'
+    )
+  num_states = x1.shape[1] // (nelec * ndim)
+  total_states = batch_size * num_states
+
+  key, subkey_pair, subkey_disp, subkey_acc = jax.random.split(key, 4)
+  pos_1 = jnp.reshape(x1, [total_states, nelec, ndim])
+  pos_e_1 = pos_1[:, :n_e, :]
+  pos_h_1 = pos_1[:, n_e:, :]
+  ell_sq_arr = jnp.asarray(resolved_ell_sq, dtype=pos_1.dtype)
+
+  w_1 = _smooth_pair_weights(pos_e_1, pos_h_1, ell_sq_arr, dist_sq_fn, eps_val)
+  w_1_flat = jnp.reshape(w_1, [total_states, n_e * n_h])
+  flat_idx = jax.random.categorical(subkey_pair, jnp.log(w_1_flat), axis=-1)
+  chosen_e = flat_idx // n_h
+  chosen_h = flat_idx % n_h
+  w_sel_1 = jnp.take_along_axis(w_1_flat, flat_idx[:, None], axis=-1)[:, 0]
+  z_1 = jnp.sum(w_1_flat, axis=-1)
+  log_p_fwd = jnp.log(w_sel_1) - jnp.log(z_1)
+
+  delta_com = jnp.asarray(stddev, dtype=pos_1.dtype) * jax.random.normal(
+      subkey_disp, shape=(total_states, ndim), dtype=pos_1.dtype
+  )
+  e_mask = jnp.arange(n_e, dtype=chosen_e.dtype)[None, :] == chosen_e[:, None]
+  h_mask = jnp.arange(n_h, dtype=chosen_h.dtype)[None, :] == chosen_h[:, None]
+  shift = delta_com[:, None, :]
+
+  pos_e_2 = pos_e_1 + jnp.where(e_mask[..., None], shift, 0.0)
+  pos_h_2 = pos_h_1 + jnp.where(h_mask[..., None], shift, 0.0)
+  pos_2 = jnp.concatenate([pos_e_2, pos_h_2], axis=1)
+  x2_wrapped = map_to_cell(jnp.reshape(pos_2, [batch_size, -1]))
+  pos_2_wrapped = jnp.reshape(x2_wrapped, [total_states, nelec, ndim])
+
+  # Preserve unselected particles bit-for-bit to avoid re-wrapping roundoff.
+  pos_e_2_w = jnp.where(e_mask[..., None], pos_2_wrapped[:, :n_e, :], pos_e_1)
+  pos_h_2_w = jnp.where(h_mask[..., None], pos_2_wrapped[:, n_e:, :], pos_h_1)
+  x2 = jnp.reshape(
+      jnp.concatenate([pos_e_2_w, pos_h_2_w], axis=1), [batch_size, -1]
+  )
+
+  # Explicitly recompute full reverse weights from X' to account for Z(X') and
+  # any floating-point roundoff in d_{i*j*}(X').
+  w_2 = _smooth_pair_weights(pos_e_2_w, pos_h_2_w, ell_sq_arr, dist_sq_fn, eps_val)
+  w_2_flat = jnp.reshape(w_2, [total_states, n_e * n_h])
+  w_sel_2 = jnp.take_along_axis(w_2_flat, flat_idx[:, None], axis=-1)[:, 0]
+  z_2 = jnp.sum(w_2_flat, axis=-1)
+  log_p_rev = jnp.log(w_sel_2) - jnp.log(z_2)
+  log_hastings = jnp.sum(
+      jnp.reshape(log_p_rev - log_p_fwd, [batch_size, num_states]), axis=-1
+  )
+
+  lp_2 = 2.0 * f(params, x2, data.spins, data.atoms, data.charges)
+  ratio = (lp_2 - lp_1) + jnp.asarray(log_hastings, dtype=lp_2.dtype)
+  rnd = jnp.log(jax.random.uniform(subkey_acc, shape=ratio.shape, dtype=ratio.dtype))
+  cond = ratio > rnd
+  x_new = jnp.where(cond[..., None], x2, x1)
+  lp_new = jnp.where(cond, lp_2, lp_1)
+  mode_acc = jnp.sum(cond).astype(jnp.float32)
+  num_accepts = num_accepts + mode_acc
+  new_data = networks.FermiNetData(**(dict(data) | {'positions': x_new}))  # type: ignore[arg-type]  # pyrefly: ignore[no-matching-overload]
+  return new_data, key, lp_new, num_accepts, mode_acc
+
+
+def mh_unpaired_carrier_update(
+    params: networks.ParamTree,
+    f: networks.LogFermiNetLike | Callable[..., jnp.ndarray],
+    data: networks.FermiNetData,
+    key: chex.PRNGKey,
+    lp_1: Any,
+    num_accepts: Any,
+    stddev: float | jnp.ndarray = 0.02,
+    atoms: Any = None,
+    ndim: int = 2,
+    map_to_cell: Callable[[jnp.ndarray], jnp.ndarray] = lambda x: x,
+    layer_counts: tuple[int, int] = (0, 0),
+    pair_select_radius: float = 0.0,
+    pair_select_radii: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    dist_sq_fn: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray] | None = None,
+    unpaired_bias: float = 10.0,
+    nspins: Sequence[int] | None = None,
+    ell_sq: jnp.ndarray | np.ndarray | None = None,
+) -> tuple[
+    networks.FermiNetData, chex.PRNGKey, jnp.ndarray, jnp.ndarray, jnp.ndarray
+]:
+  """Performs one exact-detailed-balance single-carrier move biased toward unpaired carriers.
+
+  Assigns each particle `k in {0, ..., n_e + n_h - 1}` a strictly positive
+  unpaired weight `u_k(X) = 1 / (1 + unpaired_bias * s_k(X))`, where `s_k(X)` is
+  the summed Gaussian binding affinity to opposite-charge carriers. Samples ONE
+  particle `k* ~ p_unp(. | X) = u_k(X) / sum_{k'} u_{k'}(X)` and displaces ONLY
+  particle `k*` by `delta ~ N(0, stddev^2 I_ndim)` wrapped into the cell, with
+  exact Hastings log-ratio `log p_unp(k* | X') - log p_unp(k* | X)`.
+
+  Returns:
+    `(new_data, key, lp_new, num_accepts, mode_acc_count)`.
+  """
+  if atoms is not None:
+    raise NotImplementedError(
+        'Asymmetric nuclear-distance scaling is not supported for multiscale '
+        'pair moves.'
+    )
+  if layer_counts == (0, 0) and nspins is not None:
+    n_e, n_h = _resolve_eh_counts(nspins, None)
+  else:
+    n_e, n_h = int(layer_counts[0]), int(layer_counts[1])
+  if n_e <= 0 or n_h <= 0:
+    raise ValueError(
+        f'mh_unpaired_carrier_update requires n_e > 0 and n_h > 0, got ({n_e}, {n_h}).'
+    )
+  bias_val = float(unpaired_bias)
+  if not np.isfinite(bias_val) or bias_val < 0.0:
+    raise ValueError(
+        f'unpaired_bias must be finite and >= 0.0, got {unpaired_bias!r}.'
+    )
+  if dist_sq_fn is None:
+    dist_sq_fn = _make_minimum_image_dist_sq_fn(None)
+
+  resolved_ell_sq = (
+      ell_sq
+      if ell_sq is not None
+      else _resolve_pair_select_ell_sq(
+          n_e,
+          n_h,
+          pair_select_radius=pair_select_radius,
+          pair_select_radii=pair_select_radii,
+          nspins=nspins,
+      )
+  )
+
+  x1 = data.positions
+  batch_size = x1.shape[0]
+  nelec = n_e + n_h
+  if x1.shape[1] % (nelec * ndim) != 0:
+    raise ValueError(
+        f'Position width {x1.shape[1]} is not divisible by nelec*ndim = '
+        f'{nelec * ndim}.'
+    )
+  num_states = x1.shape[1] // (nelec * ndim)
+  total_states = batch_size * num_states
+
+  key, subkey_part, subkey_disp, subkey_acc = jax.random.split(key, 4)
+  pos_1 = jnp.reshape(x1, [total_states, nelec, ndim])
+  ell_sq_arr = jnp.asarray(resolved_ell_sq, dtype=pos_1.dtype)
+
+  u_1 = _unpaired_carrier_weights(
+      pos_1[:, :n_e, :], pos_1[:, n_e:, :], ell_sq_arr, dist_sq_fn, bias_val
+  )
+  chosen_k = jax.random.categorical(subkey_part, jnp.log(u_1), axis=-1)
+  u_sel_1 = jnp.take_along_axis(u_1, chosen_k[:, None], axis=-1)[:, 0]
+  z_1 = jnp.sum(u_1, axis=-1)
+  log_p_fwd = jnp.log(u_sel_1) - jnp.log(z_1)
+
+  delta = jnp.asarray(stddev, dtype=pos_1.dtype) * jax.random.normal(
+      subkey_disp, shape=(total_states, ndim), dtype=pos_1.dtype
+  )
+  k_mask = jnp.arange(nelec, dtype=chosen_k.dtype)[None, :] == chosen_k[:, None]
+  pos_2 = pos_1 + jnp.where(k_mask[..., None], delta[:, None, :], 0.0)
+  x2_wrapped = map_to_cell(jnp.reshape(pos_2, [batch_size, -1]))
+  pos_2_wrapped = jnp.reshape(x2_wrapped, [total_states, nelec, ndim])
+
+  # Preserve unselected particles bit-for-bit to avoid re-wrapping roundoff.
+  pos_2_w = jnp.where(k_mask[..., None], pos_2_wrapped, pos_1)
+  x2 = jnp.reshape(pos_2_w, [batch_size, -1])
+
+  u_2 = _unpaired_carrier_weights(
+      pos_2_w[:, :n_e, :], pos_2_w[:, n_e:, :], ell_sq_arr, dist_sq_fn, bias_val
+  )
+  u_sel_2 = jnp.take_along_axis(u_2, chosen_k[:, None], axis=-1)[:, 0]
+  z_2 = jnp.sum(u_2, axis=-1)
+  log_p_rev = jnp.log(u_sel_2) - jnp.log(z_2)
+  log_hastings = jnp.sum(
+      jnp.reshape(log_p_rev - log_p_fwd, [batch_size, num_states]), axis=-1
+  )
+
+  lp_2 = 2.0 * f(params, x2, data.spins, data.atoms, data.charges)
+  ratio = (lp_2 - lp_1) + jnp.asarray(log_hastings, dtype=lp_2.dtype)
+  rnd = jnp.log(jax.random.uniform(subkey_acc, shape=ratio.shape, dtype=ratio.dtype))
+  cond = ratio > rnd
+  x_new = jnp.where(cond[..., None], x2, x1)
+  lp_new = jnp.where(cond, lp_2, lp_1)
+  mode_acc = jnp.sum(cond).astype(jnp.float32)
+  num_accepts = num_accepts + mode_acc
+  new_data = networks.FermiNetData(**(dict(data) | {'positions': x_new}))  # type: ignore[arg-type]  # pyrefly: ignore[no-matching-overload]
+  return new_data, key, lp_new, num_accepts, mode_acc
+
+
 def make_mcmc_step(
     batch_network,
     batch_per_device,
@@ -1304,6 +1976,15 @@ def make_mcmc_step(
     continuous_spin: bool = False,
     spin_move_prob: float = 0.25,
     joint_move_prob: float | None = None,
+    multiscale_pair_mcmc: bool = False,
+    rel_move_prob: float = 0.25,
+    com_move_prob: float = 0.25,
+    unpaired_move_prob: float = 0.25,
+    pair_select_radius: float = 0.0,
+    pair_select_radii: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    unpaired_bias: float = 10.0,
+    particle_masses: Sequence[float] | np.ndarray | jnp.ndarray | None = None,
+    n_electrons: int | None = None,
 ):
   """Creates the MCMC step function.
 
@@ -1348,6 +2029,33 @@ def make_mcmc_step(
       pair-map rejection rate, Metropolis rejection rate, and mean number of
       identified pairs per walker. Defaults to False for full backward
       compatibility.
+    continuous_spin: If True, enables continuous layer-pseudospin MCMC.
+    spin_move_prob: Probability of spin-only sweeps in continuous-spin MCMC.
+    joint_move_prob: Optional probability of joint (pos, spin) sweeps in
+      continuous-spin MCMC.
+    multiscale_pair_mcmc: If True, enables detailed-balance-exact multi-scale
+      paired MCMC with smooth state-dependent partner selection and exact
+      Hastings ratios across 4 modes (normal, pair-relative, pair-COM,
+      unpaired-carrier) with independent 4-width adaptation. Defaults to False.
+    rel_move_prob: Probability of COM-preserving relative pair sweeps in
+      multiscale pair MCMC. Defaults to 0.25.
+    com_move_prob: Probability of rigid pair COM sweeps in multiscale pair
+      MCMC. Defaults to 0.25.
+    unpaired_move_prob: Probability of unpaired-carrier single-particle sweeps
+      in multiscale pair MCMC. Defaults to 0.25.
+    pair_select_radius: Scalar selection length scale (in Bohr) for smooth
+      pair weighting `w_ij = exp(-d_ij^2 / (2 * ell^2)) + 1e-6` when
+      `pair_select_radii` is None.
+    pair_select_radii: Optional per-hole, per-hole-channel, or `(n_e, n_h)`
+      selection radii overriding `pair_select_radius`.
+    unpaired_bias: Non-negative bias `gamma_unp` in
+      `u_k = 1 / (1 + gamma_unp * s_k)` for unpaired-carrier selection.
+      Defaults to 10.0.
+    particle_masses: Optional per-particle (length `n_e + n_h`), per-channel
+      (length `len(nspins)`), or `(m_e, m_h)` positive masses defining the
+      COM-preserving relative shift `alpha_ij = m_h[j] / (m_e[i] + m_h[j])`.
+    n_electrons: Optional explicit electron count overriding channel inference
+      in `_resolve_eh_counts`.
 
   Returns:
     Callable which performs the set of MCMC steps.
@@ -1453,6 +2161,103 @@ def make_mcmc_step(
         'continuous_spin=True cannot be combined with electron-hole pair '
         'moves (pair_prob > 0).'
     )
+
+  if multiscale_pair_mcmc:
+    if continuous_spin:
+      raise ValueError(
+          'multiscale_pair_mcmc=True cannot be combined with '
+          'continuous_spin=True.'
+      )
+    if pair_prob > 0.0:
+      raise ValueError(
+          'multiscale_pair_mcmc=True cannot be combined with legacy '
+          f'pair_prob > 0 (got pair_prob={pair_prob}).'
+      )
+    if atoms is not None:
+      raise ValueError(
+          'Asymmetric nuclear-distance scaling (atoms is not None) is not '
+          'supported with multiscale_pair_mcmc=True.'
+      )
+    if (
+        isinstance(blocks, bool)
+        or not isinstance(blocks, (int, np.integer))
+        or int(blocks) < 1
+    ):
+      raise ValueError(
+          'blocks must be a positive integer for multiscale_pair_mcmc, got '
+          f'{blocks!r}.'
+      )
+    if (
+        isinstance(steps, bool)
+        or not isinstance(steps, (int, np.integer))
+        or int(steps) < 1
+    ):
+      raise ValueError(
+          'steps must be a positive integer (>= 1) for multiscale_pair_mcmc, '
+          f'got {steps!r}.'
+      )
+    rel_move_prob = float(rel_move_prob)
+    com_move_prob = float(com_move_prob)
+    unpaired_move_prob = float(unpaired_move_prob)
+    for prob_name, prob_val in (
+        ('rel_move_prob', rel_move_prob),
+        ('com_move_prob', com_move_prob),
+        ('unpaired_move_prob', unpaired_move_prob),
+    ):
+      if not np.isfinite(prob_val) or not 0.0 <= prob_val <= 1.0:
+        raise ValueError(
+            f'{prob_name} must be in [0, 1], got {prob_val!r}.'
+        )
+    ms_prob_sum = rel_move_prob + com_move_prob + unpaired_move_prob
+    if ms_prob_sum > 1.0 + 1e-12:
+      raise ValueError(
+          f'rel_move_prob ({rel_move_prob}) + com_move_prob ({com_move_prob}) '
+          f'+ unpaired_move_prob ({unpaired_move_prob}) = {ms_prob_sum} must '
+          'be <= 1.0.'
+      )
+    normal_move_prob = max(0.0, 1.0 - ms_prob_sum)
+    prob_norm = normal_move_prob + ms_prob_sum
+    ms_probs = (
+        normal_move_prob / prob_norm,
+        rel_move_prob / prob_norm,
+        com_move_prob / prob_norm,
+        unpaired_move_prob / prob_norm,
+    )
+    unpaired_bias = float(unpaired_bias)
+    if not np.isfinite(unpaired_bias) or unpaired_bias < 0.0:
+      raise ValueError(
+          f'unpaired_bias must be finite and >= 0.0, got {unpaired_bias!r}.'
+      )
+    ms_eh_counts = _resolve_eh_counts(
+        nspins, layer_counts=layer_counts, n_electrons=n_electrons
+    )
+    ms_n_e, ms_n_h = ms_eh_counts
+    if ms_n_e <= 0 or ms_n_h <= 0:
+      raise ValueError(
+          'multiscale_pair_mcmc=True requires both electrons and holes to be '
+          f'occupied (n_e > 0, n_h > 0), resolved ({ms_n_e}, {ms_n_h}) from '
+          f'nspins={nspins!r}, layer_counts={layer_counts!r}, '
+          f'n_electrons={n_electrons!r}.'
+      )
+    ms_ell_sq = _resolve_pair_select_ell_sq(
+        ms_n_e,
+        ms_n_h,
+        pair_select_radius=pair_select_radius,
+        pair_select_radii=pair_select_radii,
+        nspins=nspins,
+    )
+    ms_rel_alpha = _resolve_pair_rel_alpha(
+        ms_n_e,
+        ms_n_h,
+        particle_masses=particle_masses,
+        nspins=nspins,
+    )
+  else:
+    ms_probs = (1.0, 0.0, 0.0, 0.0)
+    ms_eh_counts = (0, 0)
+    ms_ell_sq = None
+    ms_rel_alpha = None
+
   min_pairs_required = pair_min_fraction * float(min(n_e, n_h))
   if use_pair_moves and pair_radius <= 0.0:
     raise ValueError(
@@ -1481,13 +2286,17 @@ def make_mcmc_step(
   # If PBC, map electrons back to the supercell
   if lattice is not None:
     rec = 2 * jnp.pi * jnp.linalg.inv(lattice)
-    map_to_cell = lambda p: map_to_simulation_cell(p, lattice, rec, ndim)
+    map_to_cell = lambda p: map_to_simulation_cell(p, lattice, rec, ndim).astype(
+        p.dtype
+    )
   else:
     rec = None
     map_to_cell = lambda p: p
 
   dist_sq_fn = (
-      _make_minimum_image_dist_sq_fn(lattice) if use_pair_moves else None
+      _make_minimum_image_dist_sq_fn(lattice)
+      if (use_pair_moves or multiscale_pair_mcmc)
+      else None
   )
   latch_state = {'pair_moves_enabled': pair_min_fraction <= 0.0}
 
@@ -1767,6 +2576,343 @@ def make_mcmc_step(
           'n_acc_spin': n_acc_spin,
           'n_try_joint': n_try_joint,
           'n_acc_joint': n_acc_joint,
+      }
+
+    if multiscale_pair_mcmc:
+      if width_arr.ndim > 0 and width_arr.shape[-1] == 4:
+        ms_normal_width = width_arr[..., 0]
+        ms_rel_width = width_arr[..., 1]
+        ms_com_width = width_arr[..., 2]
+        ms_unp_width = width_arr[..., 3]
+      elif width_arr.ndim == 0:
+        ms_normal_width = width
+        ms_rel_width = width
+        ms_com_width = width
+        ms_unp_width = width
+      else:
+        raise ValueError(
+            'multiscale_pair_mcmc expects a scalar width or length-4 array '
+            f'[width_normal, width_rel, width_com, width_unp], got shape '
+            f'{width_arr.shape}.'
+        )
+      batch_f = jnp.asarray(float(batch_per_device), dtype=jnp.float32)
+      key, mode_key, perm_key = jax.random.split(key, 3)
+      # Unbiased randomized systematic stratification across the 4 modes
+      # {0: normal, 1: rel, 2: com, 3: unpaired}.
+      p0, p1, p2, p3 = ms_probs
+      xi = jax.random.uniform(mode_key, shape=(), dtype=jnp.float32)
+      u_mode = (jnp.arange(steps, dtype=jnp.float32) + xi) / float(steps)
+      t0 = -1.0 if p0 <= 0.0 else (2.0 if (p1 + p2 + p3) <= 0.0 else float(p0))
+      t1 = (
+          -1.0
+          if (p0 + p1) <= 0.0
+          else (2.0 if (p2 + p3) <= 0.0 else float(p0 + p1))
+      )
+      t2 = (
+          -1.0
+          if (p0 + p1 + p2) <= 0.0
+          else (2.0 if p3 <= 0.0 else float(p0 + p1 + p2))
+      )
+      sweep_modes = jnp.where(
+          u_mode < t0,
+          jnp.int32(0),
+          jnp.where(
+              u_mode < t1,
+              jnp.int32(1),
+              jnp.where(u_mode < t2, jnp.int32(2), jnp.int32(3)),
+          ),
+      )
+      sweep_modes = jax.random.permutation(perm_key, sweep_modes)
+
+      def _ms_tracked_normal_step(args):
+        i, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_n,
+            try_n,
+            acc_r,
+            try_r,
+            acc_c,
+            try_c,
+            acc_u,
+            try_u,
+        ) = carry
+        next_data, next_key, next_lp, step_acc = inner_fun(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev=ms_normal_width,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            blocks=blocks,
+            i=i,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_n + jnp.sum(step_acc).astype(jnp.float32),
+            try_n + batch_f,
+            acc_r,
+            try_r,
+            acc_c,
+            try_c,
+            acc_u,
+            try_u,
+        )
+
+      def _ms_tracked_rel_step(args):
+        _, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_n,
+            try_n,
+            acc_r,
+            try_r,
+            acc_c,
+            try_c,
+            acc_u,
+            try_u,
+        ) = carry
+        next_data, next_key, next_lp, _, mode_acc = mh_pair_relative_update(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev=ms_rel_width,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            layer_counts=ms_eh_counts,
+            dist_sq_fn=dist_sq_fn,
+            ell_sq=ms_ell_sq,
+            rel_alpha=ms_rel_alpha,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_n,
+            try_n,
+            acc_r + mode_acc,
+            try_r + batch_f,
+            acc_c,
+            try_c,
+            acc_u,
+            try_u,
+        )
+
+      def _ms_tracked_com_step(args):
+        _, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_n,
+            try_n,
+            acc_r,
+            try_r,
+            acc_c,
+            try_c,
+            acc_u,
+            try_u,
+        ) = carry
+        next_data, next_key, next_lp, _, mode_acc = mh_pair_com_update(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev=ms_com_width,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            layer_counts=ms_eh_counts,
+            dist_sq_fn=dist_sq_fn,
+            ell_sq=ms_ell_sq,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_n,
+            try_n,
+            acc_r,
+            try_r,
+            acc_c + mode_acc,
+            try_c + batch_f,
+            acc_u,
+            try_u,
+        )
+
+      def _ms_tracked_unp_step(args):
+        _, carry = args
+        (
+            cur_data,
+            cur_key,
+            cur_lp,
+            acc_n,
+            try_n,
+            acc_r,
+            try_r,
+            acc_c,
+            try_c,
+            acc_u,
+            try_u,
+        ) = carry
+        next_data, next_key, next_lp, _, mode_acc = mh_unpaired_carrier_update(
+            params,
+            batch_network,
+            cur_data,
+            cur_key,
+            cur_lp,
+            0.0,
+            stddev=ms_unp_width,
+            atoms=atoms,
+            ndim=ndim,
+            map_to_cell=map_to_cell,
+            layer_counts=ms_eh_counts,
+            dist_sq_fn=dist_sq_fn,
+            unpaired_bias=unpaired_bias,
+            ell_sq=ms_ell_sq,
+        )
+        return (
+            next_data,
+            next_key,
+            next_lp,
+            acc_n,
+            try_n,
+            acc_r,
+            try_r,
+            acc_c,
+            try_c,
+            acc_u + mode_acc,
+            try_u + batch_f,
+        )
+
+      def _ms_step_fn(i, carry):
+        mode = sweep_modes[i // blocks]
+        return lax.switch(
+            mode,
+            (
+                _ms_tracked_normal_step,
+                _ms_tracked_rel_step,
+                _ms_tracked_com_step,
+                _ms_tracked_unp_step,
+            ),
+            (i, carry),
+        )
+
+      zero_f = jnp.zeros((), dtype=jnp.float32)
+      (
+          new_data,
+          key,
+          _,
+          n_acc_normal,
+          n_try_normal,
+          n_acc_rel,
+          n_try_rel,
+          n_acc_com,
+          n_try_com,
+          n_acc_unp,
+          n_try_unp,
+      ) = lax.fori_loop(
+          0,
+          nsteps,
+          _ms_step_fn,
+          (
+              data,
+              key,
+              logprob,
+              zero_f,
+              zero_f,
+              zero_f,
+              zero_f,
+              zero_f,
+              zero_f,
+              zero_f,
+              zero_f,
+          ),
+      )
+      n_acc_normal = _safe_psum(n_acc_normal)
+      n_try_normal = _safe_psum(n_try_normal)
+      n_acc_rel = _safe_psum(n_acc_rel)
+      n_try_rel = _safe_psum(n_try_rel)
+      n_acc_com = _safe_psum(n_acc_com)
+      n_try_com = _safe_psum(n_try_com)
+      n_acc_unp = _safe_psum(n_acc_unp)
+      n_try_unp = _safe_psum(n_try_unp)
+      total_acc = n_acc_normal + n_acc_rel + n_acc_com + n_acc_unp
+      total_try = n_try_normal + n_try_rel + n_try_com + n_try_unp
+      pmove = jnp.where(
+          total_try > 0.0, total_acc / jnp.maximum(total_try, 1.0), 0.0
+      )
+      if not return_stats:
+        return new_data, pmove
+
+      pmove_normal = jnp.where(
+          n_try_normal > 0.0,
+          n_acc_normal / jnp.maximum(n_try_normal, 1.0),
+          jnp.nan,
+      )
+      pmove_rel = jnp.where(
+          n_try_rel > 0.0,
+          n_acc_rel / jnp.maximum(n_try_rel, 1.0),
+          jnp.nan,
+      )
+      pmove_com = jnp.where(
+          n_try_com > 0.0,
+          n_acc_com / jnp.maximum(n_try_com, 1.0),
+          jnp.nan,
+      )
+      pmove_unp = jnp.where(
+          n_try_unp > 0.0,
+          n_acc_unp / jnp.maximum(n_try_unp, 1.0),
+          jnp.nan,
+      )
+      ms_n_e, ms_n_h = ms_eh_counts
+      ms_nelec = ms_n_e + ms_n_h
+      ms_num_states = max(1, new_data.positions.shape[-1] // (ms_nelec * ndim))
+      pos_final = jnp.reshape(
+          new_data.positions, [batch_per_device * ms_num_states, ms_nelec, ndim]
+      )
+      assert dist_sq_fn is not None
+      dist_sq_final = dist_sq_fn(
+          pos_final[:, :ms_n_e, :], pos_final[:, ms_n_e:, :]
+      )
+      # Minority-species nearest opposite-charge distance (bound exciton size).
+      min_eh_sq = jnp.min(
+          dist_sq_final, axis=(-2 if ms_n_h <= ms_n_e else -1)
+      )
+      mean_eh_min_dist = _safe_pmean(
+          jnp.mean(jnp.sqrt(jnp.maximum(min_eh_sq, 0.0))).astype(jnp.float32)
+      )
+      return new_data, {
+          'pmove': pmove,
+          'pmove_normal': pmove_normal,
+          'pmove_rel': pmove_rel,
+          'pmove_com': pmove_com,
+          'pmove_unp': pmove_unp,
+          'n_try_normal': n_try_normal,
+          'n_acc_normal': n_acc_normal,
+          'n_try_rel': n_try_rel,
+          'n_acc_rel': n_acc_rel,
+          'n_try_com': n_try_com,
+          'n_acc_com': n_acc_com,
+          'n_try_unp': n_try_unp,
+          'n_acc_unp': n_acc_unp,
+          'mean_eh_min_dist': mean_eh_min_dist,
       }
 
     #Just normal MH update, no pair moves
@@ -2366,4 +3512,101 @@ def update_continuous_spin_mcmc_widths(
       width = width.at[..., 1].set(
           jnp.clip(width[..., 1], min_spin_width, max_spin_width)
       )
+  return width, adapt_state
+
+
+def init_multiscale_pair_mcmc_width(
+    move_width: float,
+    rel_move_width: float = 0.0,
+    com_move_width: float = 0.0,
+    unpaired_move_width: float = 0.0,
+) -> jnp.ndarray:
+  """Initializes `[width_normal, width_rel, width_com, width_unp]` state.
+
+  Any mode-specific width left at `0.0` (the default) initializes to `move_width`.
+  """
+  w_norm = float(move_width)
+  if not np.isfinite(w_norm) or w_norm <= 0.0:
+    raise ValueError(
+        f'move_width must be finite and positive, got {move_width!r}.'
+    )
+  widths = [w_norm]
+  for name, raw in (
+      ('rel_move_width', rel_move_width),
+      ('com_move_width', com_move_width),
+      ('unpaired_move_width', unpaired_move_width),
+  ):
+    val = 0.0 if raw is None else float(raw)
+    if not np.isfinite(val) or val < 0.0:
+      raise ValueError(
+          f'{name} must be finite and >= 0.0 (0.0 defaults to move_width), '
+          f'got {raw!r}.'
+      )
+    widths.append(w_norm if val == 0.0 else val)
+  return jnp.asarray(widths, dtype=jnp.float32)
+
+
+def init_multiscale_pair_mcmc_adaptation_state(
+    adapt_frequency: int,
+) -> dict[str, Any]:
+  """Initializes rolling acceptance accumulators for multiscale pair MCMC."""
+  n = max(1, int(adapt_frequency))
+  return {
+      'try_normal': np.zeros(n, dtype=np.float64),
+      'acc_normal': np.zeros(n, dtype=np.float64),
+      'try_rel': np.zeros(n, dtype=np.float64),
+      'acc_rel': np.zeros(n, dtype=np.float64),
+      'try_com': np.zeros(n, dtype=np.float64),
+      'acc_com': np.zeros(n, dtype=np.float64),
+      'try_unp': np.zeros(n, dtype=np.float64),
+      'acc_unp': np.zeros(n, dtype=np.float64),
+  }
+
+
+def update_multiscale_pair_mcmc_widths(
+    t: int,
+    width: jnp.ndarray,
+    adapt_frequency: int,
+    mcmc_stats: Mapping[str, jnp.ndarray | np.ndarray | float],
+    adapt_state: dict[str, Any],
+    pmove_max: float = 0.55,
+    pmove_min: float = 0.5,
+    freeze_adaptation: bool = False,
+    min_width: float = 1e-4,
+    max_width: float | None = None,
+) -> tuple[jnp.ndarray, dict[str, Any]]:
+  """Independently adapts `[width_normal, width_rel, width_com, width_unp]`.
+
+  Each mode adapts strictly from its own accumulated attempt/acceptance counts
+  over the `adapt_frequency` window, so tight intralayer relative widths never
+  collapse wide COM or unpaired-carrier widths (and vice versa). When
+  `max_width` is provided (e.g. simulation cell extent in periodic systems),
+  all proposal widths are clamped to `[min_width, max_width]` so translation-
+  invariant COM proposals cannot grow without bound and degrade float32
+  precision.
+  """
+  if adapt_frequency <= 0 or freeze_adaptation:
+    return width, adapt_state
+  t_since_update = t % adapt_frequency
+  modes = ('normal', 'rel', 'com', 'unp')
+  for mode in modes:
+    adapt_state[f'try_{mode}'][t_since_update] = float(
+        np.asarray(mcmc_stats[f'n_try_{mode}']).reshape(-1)[0]
+    )
+    adapt_state[f'acc_{mode}'][t_since_update] = float(
+        np.asarray(mcmc_stats[f'n_acc_{mode}']).reshape(-1)[0]
+    )
+  if t > 0 and t_since_update == 0:
+    for idx, mode in enumerate(modes):
+      total_try = float(np.sum(adapt_state[f'try_{mode}']))
+      if total_try > 0.0:
+        acc_rate = float(np.sum(adapt_state[f'acc_{mode}'])) / total_try
+        if acc_rate > pmove_max:
+          width = width.at[..., idx].multiply(1.1)
+        elif acc_rate < pmove_min:
+          width = width.at[..., idx].divide(1.1)
+    if min_width is not None:
+      width = jnp.maximum(width, jnp.asarray(min_width, dtype=width.dtype))
+    if max_width is not None:
+      width = jnp.minimum(width, jnp.asarray(max_width, dtype=width.dtype))
   return width, adapt_state

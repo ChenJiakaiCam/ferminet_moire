@@ -292,6 +292,10 @@ class BaseNetworkOptions:
     com_shifts: Optional array of primitive lattice shifts ``l`` inside the
       simulation supercell, shape ``(n_shifts, ndim)`` in Bohr, used with
       ``com_momentum`` to project onto the ``k_p`` momentum sector.
+    spatial_exchange_symmetrize: Optional explicit spatial exchange projection
+      mode: ``None``/``'none'`` (disabled), ``'e_singlet'`` (``(1+P_e)/2``),
+      ``'e_triplet'`` (``(1-P_e)/2``), ``'h_singlet'`` (``(1+P_h)/2``), or
+      ``'eh_singlet'`` (``(1+P_e)(1+P_h)/4``).
   """
 
   ndim: int = 3
@@ -316,6 +320,7 @@ class BaseNetworkOptions:
   continuous_spin: bool = False
   com_momentum: Optional[jnp.ndarray] = None
   com_shifts: Optional[jnp.ndarray] = None
+  spatial_exchange_symmetrize: Optional[str] = None
 
 
 @attr.s(auto_attribs=True, kw_only=True)
@@ -351,13 +356,22 @@ class FermiNetOptions(BaseNetworkOptions):
       Defaults to False for 100% backwards compatibility.
     agp_use_two_electron_stream: If True (and agp=True), include the layer-L
       two-electron stream contribution in the FermiNet geminal.
-    agp_pairing: Pairing channel convention when agp=True. Either
+    agp_pairing: Pairing channel convention when agp=True. One of
       'interlayer' (default; pairs layer 0 with layer 1 for 2- or 4-channel
-      bilayers) or 'intralayer' (pairs adjacent spin channels (2m, 2m+1)).
+      bilayers), 'intralayer' (pairs adjacent spin channels (2m, 2m+1)), or
+      'eh' (general electron-hole pairing supporting 2, 3, 4, or 6 channels,
+      e.g. (n_e, n_h_inter, n_h_intra) or
+      (n_e_up, n_e_dn, n_h_inter_up, n_h_inter_dn, n_h_intra_up, n_h_intra_dn)).
     agp_two_electron_symmetric: If True (and agp=True with
       agp_use_two_electron_stream=True), use the symmetrized product
       ``h_two[a, b] * h_two[b, a]^T`` matching Lou et al. (2024) Eq. (19).
       If False, use the directed ``h_two[a, b]`` features directly.
+    agp_blocks: Optional explicit AGP pairing block specification
+      ``((channels_a, channels_b), ...)`` overriding ``agp_pairing`` when not
+      None.
+    agp_geminal_residual: Optional configuration mapping for an additive
+      Jastrow-stripped Gaussian-mixture ``phi_1s(r^2)`` geminal residual basis
+      added directly to each AGP pair geminal after single-particle envelopes.
   """
 
   hidden_dims: FermiLayers = ((256, 32), (256, 32), (256, 32), (256, 32))
@@ -371,6 +385,10 @@ class FermiNetOptions(BaseNetworkOptions):
   agp_use_two_electron_stream: bool = True
   agp_pairing: str = 'interlayer'
   agp_two_electron_symmetric: bool = True
+  agp_blocks: Optional[
+      Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]
+  ] = None
+  agp_geminal_residual: Optional[Mapping[str, Any]] = None
 
 
 # Network class.
@@ -1160,6 +1178,39 @@ def make_fermi_net_layers(
 ## Network layers: orbitals ##
 
 
+def _resolve_jastrow_kwargs_for_options(
+    options: BaseNetworkOptions,
+) -> Optional[Mapping[str, Any]]:
+  """Returns effective ``jastrow_kwargs`` consistent with exchange projection.
+
+  When ``options.jastrow`` is ``RYTOVA_KELDYSH`` and
+  ``options.spatial_exchange_symmetrize == 'e_triplet'``, opposite-spin
+  electrons in channels ``(0, 1)`` are projected onto a spatially antisymmetric
+  (``|m| = 1``) state, which requires the ``|m| = 1`` logarithmic coalescence
+  coefficient ``c_1 = -mu / (4 * kappa * r_0)`` instead of ``c_0 = 2 * c_1``.
+  """
+  if options.jastrow != jastrows.JastrowType.RYTOVA_KELDYSH:
+    return options.jastrow_kwargs
+  mode = _normalize_spatial_exchange_mode(options.spatial_exchange_symmetrize)
+  if mode != 'e_triplet':
+    return options.jastrow_kwargs
+  merged = dict(options.jastrow_kwargs) if options.jastrow_kwargs is not None else {}
+  existing = merged.get('antisymmetric_channel_pairs')
+  pairs: list[Tuple[int, int]] = []
+  seen: set[Tuple[int, int]] = set()
+  if existing is not None:
+    for pair in existing:
+      ca, cb = int(pair[0]), int(pair[1])
+      canon = (min(ca, cb), max(ca, cb))
+      if canon not in seen:
+        seen.add(canon)
+        pairs.append((ca, cb))
+  if (0, 1) not in seen:
+    pairs.append((0, 1))
+  merged['antisymmetric_channel_pairs'] = tuple(pairs)
+  return merged
+
+
 def make_orbitals(
     nspins: Tuple[int, int],
     charges: jnp.ndarray,
@@ -1185,7 +1236,10 @@ def make_orbitals(
 
   # Optional Jastrow factor.
   jastrow_init, jastrow_apply = jastrows.get_jastrow(
-      options.jastrow, options.lattice, options.ndim, options.jastrow_kwargs
+      options.jastrow,
+      options.lattice,
+      options.ndim,
+      _resolve_jastrow_kwargs_for_options(options),
   )
 
   def init(key: chex.PRNGKey) -> ParamTree:
@@ -1381,6 +1435,9 @@ def _resolve_agp_blocks(
     nspins: Sequence[int],
     full_det: bool,
     agp_pairing: str,
+    agp_blocks: Optional[
+        Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]
+    ] = None,
 ) -> Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]:
   """Resolves non-empty AGP pairing blocks ``((channels_a, channels_b), ...)``.
 
@@ -1392,24 +1449,28 @@ def _resolve_agp_blocks(
 
   Args:
     nspins: Particle counts per fermion channel.
-    full_det: For 4-channel ``'interlayer'`` pairing, True pairs all electron
-      channels ``(0, 1)`` against all hole channels ``(2, 3)`` in a single
-      dense ``max(N_e, N_h)`` AGP determinant; False separates into two
-      parallel-spin AGP blocks ``((0,), (2,))`` and ``((1,), (3,))``. Has no
-      effect for 2-channel systems or ``'intralayer'`` pairing.
-    agp_pairing: Either ``'interlayer'`` or ``'intralayer'``. For 2-channel
-      ``(n_0, n_1)`` systems, both modes pair channel 0 with channel 1; use a
-      4-channel tuple to distinguish intra-layer from inter-layer pairing in a
-      bilayer.
+    full_det: For 4-channel ``'interlayer'`` / ``'eh'`` or 6-channel ``'eh'``
+      pairing, True pairs all electron channels against all hole channels in a
+      single dense ``max(N_e, N_h)`` AGP determinant; False separates into
+      spin-matched AGP blocks. Has no effect for 2-channel, 3-channel, or
+      ``'intralayer'`` pairing, or when ``agp_blocks`` is explicitly given.
+    agp_pairing: One of ``'interlayer'``, ``'intralayer'``, or ``'eh'``. For
+      2-channel ``(n_0, n_1)`` systems, all modes pair channel 0 with channel 1;
+      for 3-channel ``'eh'`` systems ``(n_e, n_h_inter, n_h_intra)``, pairs
+      ``((0,), (1, 2))``; for 6-channel ``'eh'`` systems, pairs ``(0, 1)``
+      against ``(2, 3, 4, 5)`` (if ``full_det``) or ``((0,), (2, 4))`` and
+      ``((1,), (3, 5))`` (if not ``full_det``).
+    agp_blocks: Optional explicit pairing block tuple
+      ``((group_a, group_b), ...)`` overriding ``agp_pairing`` when provided.
 
   Returns:
     Tuple of ``(active_a, active_b)`` channel-index tuples with empty channels
     and completely empty blocks pruned.
   """
-  if agp_pairing not in ('interlayer', 'intralayer'):
+  if agp_pairing not in ('interlayer', 'intralayer', 'eh'):
     raise ValueError(
-        f"Unsupported agp_pairing={agp_pairing!r}; expected 'interlayer' or "
-        "'intralayer'."
+        f"Unsupported agp_pairing={agp_pairing!r}; expected 'interlayer', "
+        "'intralayer', or 'eh'."
     )
   if any(s < 0 for s in nspins):
     raise ValueError(f'Particle counts in nspins must be non-negative: {nspins}')
@@ -1417,10 +1478,84 @@ def _resolve_agp_blocks(
     raise ValueError('No electrons present!')
 
   n_ch = len(nspins)
-  if n_ch == 2:
-    raw_blocks: Sequence[Tuple[Tuple[int, ...], Tuple[int, ...]]] = (
-        ((0,), (1,)),
+  if agp_blocks is not None:
+    if not isinstance(agp_blocks, Sequence) or isinstance(
+        agp_blocks, (str, bytes)
+    ):
+      raise ValueError(
+          'agp_blocks must be a sequence of (channels_a, channels_b) pairs, '
+          f'got {type(agp_blocks).__name__}.'
+      )
+    seen_channels: set[int] = set()
+    validated_blocks = []
+    for block_idx, block in enumerate(agp_blocks):
+      if (
+          not isinstance(block, Sequence)
+          or isinstance(block, (str, bytes))
+          or len(block) != 2
+      ):
+        raise ValueError(
+            f'agp_blocks[{block_idx}] must be a 2-tuple '
+            f'(channels_a, channels_b), got {block!r}.'
+        )
+      parsed_sides = []
+      for side_idx, group in enumerate(block):
+        if not isinstance(group, Sequence) or isinstance(group, (str, bytes)):
+          raise ValueError(
+              f'agp_blocks[{block_idx}][{side_idx}] must be a sequence of '
+              f'channel indices, got {group!r}.'
+          )
+        parsed_group = []
+        for c in group:
+          if isinstance(c, bool) or not isinstance(c, (int, np.integer)):
+            raise ValueError(
+                f'Channel index in agp_blocks[{block_idx}][{side_idx}] must '
+                f'be an int, got {c!r}.'
+            )
+          c_int = int(c)
+          if c_int < 0 or c_int >= n_ch:
+            raise ValueError(
+                f'Channel index {c_int} in agp_blocks is out of range '
+                f'[0, {n_ch}) for nspins={nspins}.'
+            )
+          if c_int in seen_channels:
+            raise ValueError(
+                f'Channel index {c_int} appears more than once in agp_blocks='
+                f'{agp_blocks!r}.'
+            )
+          seen_channels.add(c_int)
+          parsed_group.append(c_int)
+        parsed_sides.append(tuple(parsed_group))
+      validated_blocks.append((parsed_sides[0], parsed_sides[1]))
+    raw_blocks: Sequence[Tuple[Tuple[int, ...], Tuple[int, ...]]] = tuple(
+        validated_blocks
     )
+  elif agp_pairing == 'eh':
+    if n_ch == 2:
+      raw_blocks = (((0,), (1,)),)
+    elif n_ch == 3:
+      raw_blocks = (((0,), (1, 2)),)
+    elif n_ch == 4:
+      raw_blocks = (
+          (((0, 1), (2, 3)),) if full_det else (((0,), (2,)), ((1,), (3,)))
+      )
+    elif n_ch == 6:
+      raw_blocks = (
+          (((0, 1), (2, 3, 4, 5)),)
+          if full_det
+          else (((0,), (2, 4)), ((1,), (3, 5)))
+      )
+    else:
+      raise ValueError(
+          "agp_pairing='eh' requires 2, 3, 4, or 6 fermion channels "
+          '(e.g. (N_e, N_h), (N_e, N_h_inter, N_h_intra), '
+          '(N_e_up, N_e_dn, N_h_up, N_h_dn), or '
+          '(N_e_up, N_e_dn, N_h_inter_up, N_h_inter_dn, '
+          'N_h_intra_up, N_h_intra_dn)), '
+          f'got {nspins}.'
+      )
+  elif n_ch == 2:
+    raw_blocks = (((0,), (1,)),)
   elif agp_pairing == 'interlayer':
     if n_ch != 4:
       raise ValueError(
@@ -1445,7 +1580,233 @@ def _resolve_agp_blocks(
     active_b = tuple(c for c in group_b if nspins[c] > 0)
     if active_a or active_b:
       blocks.append((active_a, active_b))
+
+  if agp_blocks is not None:
+    covered = {c for a, b in blocks for c in (*a, *b)}
+    missing = [c for c, s in enumerate(nspins) if s > 0 and c not in covered]
+    if missing:
+      raise ValueError(
+          f'agp_blocks omits populated fermion channels {missing} '
+          f'for nspins={nspins}.'
+      )
   return tuple(blocks)
+
+
+_AGP_RESIDUAL_ALLOWED_KEYS = frozenset({
+    'pair_gaussians',
+    'init_amp',
+    'offdiag_spin_amp',
+    'neural_init_scale',
+    'trainable_amp',
+    'trainable_widths',
+    'amp_spread',
+})
+
+
+def _to_plain_mapping(obj: Any, name: str) -> Mapping[Any, Any]:
+  """Converts a Mapping or ConfigDict-like object to a plain Mapping."""
+  if hasattr(obj, 'to_dict') and callable(obj.to_dict):
+    obj = obj.to_dict()
+  if not isinstance(obj, Mapping):
+    raise ValueError(f'{name} must be a mapping, got {type(obj).__name__}.')
+  return obj
+
+
+def _parse_finite_float(
+    val: Any, name: str, *, non_negative: bool = False
+) -> float:
+  if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
+    raise ValueError(f'{name} must be a finite float, got {val!r}.')
+  fval = float(val)
+  if not np.isfinite(fval):
+    raise ValueError(f'{name} must be finite, got {val!r}.')
+  if non_negative and fval < 0.0:
+    raise ValueError(f'{name} must be non-negative, got {val!r}.')
+  return fval
+
+
+def _parse_bool(val: Any, name: str) -> bool:
+  if not isinstance(val, (bool, np.bool_)):
+    raise ValueError(f'{name} must be a bool, got {val!r}.')
+  return bool(val)
+
+
+def _parse_gaussian_mixture(
+    entry: Any, key_label: Any
+) -> dict[str, np.ndarray]:
+  """Validates a single Gaussian-mixture spec containing ``weights`` and ``inv_2sigma2``."""
+  entry_map = _to_plain_mapping(
+      entry, f"agp_geminal_residual['pair_gaussians'][{key_label!r}]"
+  )
+  if 'weights' not in entry_map or 'inv_2sigma2' not in entry_map:
+    raise ValueError(
+        f"agp_geminal_residual['pair_gaussians'][{key_label!r}] must contain "
+        "keys 'weights' and 'inv_2sigma2', got "
+        f'{sorted(entry_map.keys())}.'
+    )
+  weights = np.asarray(entry_map['weights'], dtype=np.float64)
+  inv_2sigma2 = np.asarray(entry_map['inv_2sigma2'], dtype=np.float64)
+  if weights.ndim != 1 or weights.size == 0:
+    raise ValueError(
+        f"Gaussian 'weights' for {key_label!r} must be a non-empty 1D "
+        f'sequence, got shape {weights.shape}.'
+    )
+  if inv_2sigma2.shape != weights.shape:
+    raise ValueError(
+        f"Gaussian 'inv_2sigma2' shape {inv_2sigma2.shape} must match "
+        f"'weights' shape {weights.shape} for {key_label!r}."
+    )
+  if not np.all(np.isfinite(weights)):
+    raise ValueError(f"Gaussian 'weights' for {key_label!r} must be finite.")
+  if not np.all(np.isfinite(inv_2sigma2)) or np.any(inv_2sigma2 <= 0.0):
+    raise ValueError(
+        f"Gaussian 'inv_2sigma2' for {key_label!r} must be finite and "
+        'strictly positive (in Bohr^-2).'
+    )
+  return {'weights': weights, 'inv_2sigma2': inv_2sigma2}
+
+
+def _compute_residual_init_amp(
+    c_a: int,
+    c_b: int,
+    *,
+    nspins: Sequence[int],
+    agp_pairing: str,
+    num_dets_total: int,
+    init_amp: float,
+    offdiag_spin_amp: float,
+    amp_spread: float,
+) -> np.ndarray:
+  """Computes deterministic per-determinant initial residual amplitudes."""
+  if num_dets_total == 1:
+    offsets = np.zeros((1,), dtype=np.float64)
+  else:
+    offsets = np.linspace(-1.0, 1.0, num_dets_total, dtype=np.float64)
+
+  is_cross_spin = (
+      agp_pairing != 'intralayer'
+      and len(nspins) in (4, 6)
+      and (c_a % 2 != c_b % 2)
+  )
+  if not is_cross_spin:
+    return init_amp * (1.0 + amp_spread * offsets)
+
+  # Cross-spin pairs in 4-ch/6-ch dense AGP:
+  # Use the exact same per-determinant magnitude envelope as spin-matched
+  # sub-blocks, with opposite signs on (up, dn) [e.g. (0, 3), (0, 5)] vs
+  # (dn, up) [e.g. (1, 2), (1, 4)]. At offdiag_spin_amp == init_amp (default
+  # 1.0), the 2x2 biexciton determinant equals
+  #   A_k^2 (phi_11 phi_22 + phi_12 phi_21),
+  # which is an exact spatial singlet (zero electron/hole exchange-odd weight
+  # when neural_init_scale == 0) and strictly nodeless at opposite-spin
+  # coincidence, while the (1, 1, 1, 0) trion determinant has balanced
+  # +A_k phi(r_{e,up}-r_h) u_dn + A_k phi(r_{e,dn}-r_h) u_up structure.
+  pair_sign = 1.0 if (c_a % 2 == 0) else -1.0
+  return pair_sign * offdiag_spin_amp * (1.0 + amp_spread * offsets)
+
+
+def _parse_agp_geminal_residual(
+    agp_geminal_residual: Mapping[str, Any],
+    *,
+    nspins: Sequence[int],
+    blocks: Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...],
+    agp_pairing: str,
+    num_dets_total: int,
+) -> dict[str, Any]:
+  """Validates and resolves ``agp_geminal_residual`` for active geminal pairs."""
+  cfg = _to_plain_mapping(agp_geminal_residual, 'agp_geminal_residual')
+  unknown_keys = set(cfg.keys()) - _AGP_RESIDUAL_ALLOWED_KEYS
+  if unknown_keys:
+    raise ValueError(
+        f'Unknown keys in agp_geminal_residual: {sorted(unknown_keys)}; '
+        f'expected subset of {sorted(_AGP_RESIDUAL_ALLOWED_KEYS)}.'
+    )
+  if 'pair_gaussians' not in cfg:
+    raise ValueError("agp_geminal_residual must include 'pair_gaussians'.")
+
+  pair_gaussians_raw = _to_plain_mapping(
+      cfg['pair_gaussians'], "agp_geminal_residual['pair_gaussians']"
+  )
+  parsed_gaussians = {
+      k: _parse_gaussian_mixture(v, k) for k, v in pair_gaussians_raw.items()
+  }
+
+  init_amp = _parse_finite_float(
+      cfg.get('init_amp', 1.0), "agp_geminal_residual['init_amp']"
+  )
+  offdiag_spin_amp = _parse_finite_float(
+      cfg.get('offdiag_spin_amp', 1.0),
+      "agp_geminal_residual['offdiag_spin_amp']",
+  )
+  neural_init_scale = _parse_finite_float(
+      cfg.get('neural_init_scale', 0.05),
+      "agp_geminal_residual['neural_init_scale']",
+      non_negative=True,
+  )
+  trainable_amp = _parse_bool(
+      cfg.get('trainable_amp', True), "agp_geminal_residual['trainable_amp']"
+  )
+  trainable_widths = _parse_bool(
+      cfg.get('trainable_widths', False),
+      "agp_geminal_residual['trainable_widths']",
+  )
+  amp_spread = _parse_finite_float(
+      cfg.get('amp_spread', 0.05),
+      "agp_geminal_residual['amp_spread']",
+      non_negative=True,
+  )
+
+  pairs: dict[Tuple[int, int], dict[str, np.ndarray]] = {}
+  for active_a, active_b in blocks:
+    if not active_a or not active_b:
+      continue
+    for c_a in active_a:
+      for c_b in active_b:
+        tuple_key = (c_a, c_b)
+        str_key = f'{c_a}_{c_b}'
+        has_tuple = tuple_key in parsed_gaussians
+        has_str = str_key in parsed_gaussians
+        if has_tuple and has_str:
+          raise ValueError(
+              "agp_geminal_residual['pair_gaussians'] contains duplicate keys "
+              f'{tuple_key!r} and {str_key!r}.'
+          )
+        if has_tuple:
+          g_spec = parsed_gaussians[tuple_key]
+        elif has_str:
+          g_spec = parsed_gaussians[str_key]
+        elif 'default' in parsed_gaussians:
+          g_spec = parsed_gaussians['default']
+        else:
+          raise ValueError(
+              "agp_geminal_residual['pair_gaussians'] has no entry for active "
+              f'geminal pair {tuple_key!r} (tried {tuple_key!r}, {str_key!r}, '
+              "and 'default')."
+          )
+        pairs[tuple_key] = {
+            'weights': g_spec['weights'],
+            'inv_2sigma2': g_spec['inv_2sigma2'],
+            'init_amp': _compute_residual_init_amp(
+                c_a,
+                c_b,
+                nspins=nspins,
+                agp_pairing=agp_pairing,
+                num_dets_total=num_dets_total,
+                init_amp=init_amp,
+                offdiag_spin_amp=offdiag_spin_amp,
+                amp_spread=amp_spread,
+            ),
+        }
+
+  return {
+      'pairs': pairs,
+      'init_amp': init_amp,
+      'offdiag_spin_amp': offdiag_spin_amp,
+      'neural_init_scale': neural_init_scale,
+      'trainable_amp': trainable_amp,
+      'trainable_widths': trainable_widths,
+      'amp_spread': amp_spread,
+  }
 
 
 def agp_checkpoint_layout(
@@ -1462,7 +1823,7 @@ def agp_checkpoint_layout(
   """
   if not isinstance(options, FermiNetOptions) or not options.agp:
     return None
-  return {
+  layout: dict[str, Any] = {
       'nspins': [int(n) for n in nspins],
       'hidden_dims': [[int(d1), int(d2)] for d1, d2 in options.hidden_dims],
       'agp_pairing': str(options.agp_pairing),
@@ -1477,6 +1838,43 @@ def agp_checkpoint_layout(
       'use_last_layer': bool(options.use_last_layer),
       'jastrow': options.jastrow.name,
   }
+  if options.agp_blocks is not None or options.agp_geminal_residual is not None:
+    resolved = _resolve_agp_blocks(
+        nspins, options.full_det, options.agp_pairing, options.agp_blocks
+    )
+    if options.agp_blocks is not None:
+      layout['agp_blocks'] = [
+          [[int(c) for c in a], [int(c) for c in b]] for a, b in resolved
+      ]
+    if options.agp_geminal_residual is not None:
+      res_spec = _parse_agp_geminal_residual(
+          options.agp_geminal_residual,
+          nspins=nspins,
+          blocks=resolved,
+          agp_pairing=options.agp_pairing,
+          num_dets_total=options.determinants * max(options.states, 1),
+      )
+      layout['agp_geminal_residual'] = {
+          'pair_gaussians': {
+              f'{c_a}_{c_b}': {
+                  'weights': [float(w) for w in entry['weights']],
+                  'inv_2sigma2': [float(g) for g in entry['inv_2sigma2']],
+              }
+              for (c_a, c_b), entry in sorted(res_spec['pairs'].items())
+          },
+          'init_amp': float(res_spec['init_amp']),
+          'offdiag_spin_amp': float(res_spec['offdiag_spin_amp']),
+          'neural_init_scale': float(res_spec['neural_init_scale']),
+          'trainable_amp': bool(res_spec['trainable_amp']),
+          'trainable_widths': bool(res_spec['trainable_widths']),
+          'amp_spread': float(res_spec['amp_spread']),
+      }
+  spatial_exch = _normalize_spatial_exchange_mode(
+      options.spatial_exchange_symmetrize
+  )
+  if spatial_exch is not None:
+    layout['spatial_exchange_symmetrize'] = spatial_exch
+  return layout
 
 
 def make_agp_orbitals(
@@ -1518,7 +1916,9 @@ def make_agp_orbitals(
     ``(init, apply)`` pair compatible with ``network_blocks.logdet_matmul``.
   """
   equivariant_layers_init, equivariant_layers_apply = equivariant_layers
-  blocks = _resolve_agp_blocks(nspins, options.full_det, options.agp_pairing)
+  blocks = _resolve_agp_blocks(
+      nspins, options.full_det, options.agp_pairing, options.agp_blocks
+  )
   has_any_geminal = any(bool(a) and bool(b) for a, b in blocks)
   use_two_electron_stream = (
       options.agp_use_two_electron_stream and has_any_geminal
@@ -1538,6 +1938,27 @@ def make_agp_orbitals(
   num_states = max(options.states, 1)
   num_dets_total = options.determinants * num_states
   complex_mult = 2 if options.complex_output else 1
+
+  residual_spec: Optional[dict[str, Any]] = None
+  inv_lattice_t_np: Optional[np.ndarray] = None
+  lattice_metric_np: Optional[np.ndarray] = None
+  if options.agp_geminal_residual is not None:
+    residual_spec = _parse_agp_geminal_residual(
+        options.agp_geminal_residual,
+        nspins=nspins,
+        blocks=blocks,
+        agp_pairing=options.agp_pairing,
+        num_dets_total=num_dets_total,
+    )
+    if options.lattice is not None:
+      lattice_np = np.asarray(options.lattice, dtype=np.float64)
+      if lattice_np.shape != (options.ndim, options.ndim):
+        raise ValueError(
+            f'Expected lattice of shape ({options.ndim}, {options.ndim}), '
+            f'got {lattice_np.shape}.'
+        )
+      inv_lattice_t_np = np.linalg.inv(lattice_np).T
+      lattice_metric_np = lattice_np.T @ lattice_np
 
   # Precompute per-block dimensions and per-active-channel envelope sizes.
   block_specs = []
@@ -1569,7 +1990,10 @@ def make_agp_orbitals(
 
   # Optional Jastrow factor.
   jastrow_init, jastrow_apply = jastrows.get_jastrow(
-      options.jastrow, options.lattice, options.ndim, options.jastrow_kwargs
+      options.jastrow,
+      options.lattice,
+      options.ndim,
+      _resolve_jastrow_kwargs_for_options(options),
   )
 
   def _validate_agp_params(params: Any) -> None:
@@ -1715,6 +2139,15 @@ def make_agp_orbitals(
         )
 
     expected_gem_out = num_dets_total * complex_mult
+    expected_pair_keys = {'one'}
+    if use_two_electron_stream:
+      expected_pair_keys.add('two')
+    if residual_spec is not None:
+      if residual_spec['trainable_amp']:
+        expected_pair_keys.add('res_amp')
+      if residual_spec['trainable_widths']:
+        expected_pair_keys.add('res_log_scale')
+
     for spec, block in zip(block_specs, saved_blocks, strict=True):
       if not isinstance(block, Mapping):
         raise ValueError('Each AGP block entry in params["agp"] must be a mapping.')
@@ -1752,6 +2185,30 @@ def make_agp_orbitals(
               'AGP two-electron geminal parameter layout does not match the '
               'network.'
           )
+        if set(pair.keys()) != expected_pair_keys:
+          raise ValueError(
+              'AGP geminal parameter layout mismatch: expected keys '
+              f'{sorted(expected_pair_keys)}, got {sorted(pair.keys())} '
+              '(check agp_geminal_residual settings).'
+          )
+        if residual_spec is not None:
+          if (
+              residual_spec['trainable_amp']
+              and jnp.shape(pair['res_amp']) != (expected_gem_out,)
+          ):
+            raise ValueError(
+                'AGP geminal parameter layout mismatch: expected res_amp '
+                f'shape {(expected_gem_out,)}, got '
+                f"{jnp.shape(pair['res_amp'])}."
+            )
+          if (
+              residual_spec['trainable_widths']
+              and jnp.shape(pair['res_log_scale']) != (1,)
+          ):
+            raise ValueError(
+                'AGP geminal parameter layout mismatch: expected res_log_scale '
+                f"shape (1,), got {jnp.shape(pair['res_log_scale'])}."
+            )
       for name, count, excess in (
           ('unpaired_a', na, spec['u_a']),
           ('unpaired_b', nb, spec['u_b']),
@@ -1810,8 +2267,8 @@ def make_agp_orbitals(
       b_params: dict[str, Any] = {}
       if spec['has_geminal']:
         geminal_params = []
-        for _ in spec['active_a']:
-          for _ in spec['active_b']:
+        for c_a in spec['active_a']:
+          for c_b in spec['active_b']:
             pair_params = {}
             key, subkey = jax.random.split(key)
             pair_params['one'] = network_blocks.init_linear_layer(
@@ -1828,6 +2285,29 @@ def make_agp_orbitals(
                   out_dim=num_dets_total * complex_mult,
                   include_bias=False,
               )
+            if residual_spec is not None:
+              scale = residual_spec['neural_init_scale']
+              w_dtype = pair_params['one']['w'].dtype
+              scale_arr = jnp.asarray(scale, dtype=w_dtype)
+              pair_params['one']['w'] = pair_params['one']['w'] * scale_arr
+              if 'b' in pair_params['one']:
+                pair_params['one']['b'] = pair_params['one']['b'] * scale_arr
+              if use_two_electron_stream:
+                pair_params['two']['w'] = pair_params['two']['w'] * scale_arr
+              if residual_spec['trainable_amp']:
+                amp_re = jnp.asarray(
+                    residual_spec['pairs'][(c_a, c_b)]['init_amp'],
+                    dtype=w_dtype,
+                )
+                if options.complex_output:
+                  res_amp_init = jnp.zeros(
+                      (num_dets_total * 2,), dtype=w_dtype
+                  ).at[::2].set(amp_re)
+                else:
+                  res_amp_init = amp_re
+                pair_params['res_amp'] = res_amp_init
+              if residual_spec['trainable_widths']:
+                pair_params['res_log_scale'] = jnp.zeros((1,), dtype=w_dtype)
             geminal_params.append(pair_params)
         b_params['geminal'] = geminal_params
 
@@ -1926,6 +2406,22 @@ def make_agp_orbitals(
         return None
       return env_c[:, start:end]
 
+    def _pair_r_sq(ee_ab: jnp.ndarray) -> jnp.ndarray:
+      if inv_lattice_t_np is not None:
+        assert lattice_metric_np is not None
+        inv_lt = jnp.asarray(inv_lattice_t_np, dtype=ee_ab.dtype)
+        metric = jnp.asarray(lattice_metric_np, dtype=ee_ab.dtype)
+        two_pi = jnp.asarray(2.0 * np.pi, dtype=ee_ab.dtype)
+        inv_4pi2 = jnp.asarray(1.0 / (4.0 * np.pi**2), dtype=ee_ab.dtype)
+        s = ee_ab @ inv_lt
+        phase = two_pi * s
+        a = 1.0 - jnp.cos(phase)
+        b = jnp.sin(phase)
+        cos_term = jnp.einsum('...m,mn,...n->...', a, metric, a)
+        sin_term = jnp.einsum('...m,mn,...n->...', b, metric, b)
+        return inv_4pi2 * (cos_term + sin_term)
+      return jnp.sum(ee_ab * ee_ab, axis=-1)
+
     agp_matrices = []
     for spec, b_params in zip(block_specs, params['agp'], strict=True):
       active_a = spec['active_a']
@@ -1975,6 +2471,35 @@ def make_agp_orbitals(
               core = core * env_a_gem[:, None, :]
             if env_b_gem is not None:
               core = core * env_b_gem[None, :, :]
+
+            if residual_spec is not None:
+              pair_res = residual_spec['pairs'][(c_a, c_b)]
+              r_sq_ab = _pair_r_sq(
+                  ee[channel_slices[c_a], channel_slices[c_b], :]
+              )
+              r_dtype = r_sq_ab.dtype
+              weights = jnp.asarray(pair_res['weights'], dtype=r_dtype)
+              inv_2sigma2 = jnp.asarray(pair_res['inv_2sigma2'], dtype=r_dtype)
+              if residual_spec['trainable_widths']:
+                width_scale = jnp.exp(pair_p['res_log_scale'].astype(r_dtype))
+              else:
+                width_scale = jnp.asarray(1.0, dtype=r_dtype)
+              phi_1s_ab = jnp.sum(
+                  weights
+                  * jnp.exp(
+                      -r_sq_ab[..., None] * (inv_2sigma2 * width_scale)
+                  ),
+                  axis=-1,
+              )
+              if residual_spec['trainable_amp']:
+                res_amp_raw = pair_p['res_amp']
+                if options.complex_output:
+                  res_amp = res_amp_raw[::2] + 1.0j * res_amp_raw[1::2]
+                else:
+                  res_amp = res_amp_raw
+              else:
+                res_amp = jnp.asarray(pair_res['init_amp'], dtype=core.dtype)
+              core = core + res_amp[None, None, :] * phi_1s_ab[..., None]
 
             # (n_a, n_b, K) -> (K, n_a, n_b)
             col_blocks.append(jnp.transpose(core, (2, 0, 1)))
@@ -2249,6 +2774,193 @@ def apply_com_symmetrization(
   return out_phase, out_logabs
 
 
+_SPATIAL_EXCHANGE_MODES = frozenset({
+    'e_singlet',
+    'e_triplet',
+    'h_singlet',
+    'eh_singlet',
+})
+
+
+def _normalize_spatial_exchange_mode(mode: Optional[str]) -> Optional[str]:
+  """Normalizes an optional ``spatial_exchange_symmetrize`` mode string."""
+  if mode is None:
+    return None
+  if not isinstance(mode, str):
+    raise ValueError(
+        'spatial_exchange_symmetrize must be None or a string, '
+        f'got {mode!r}.'
+    )
+  norm = mode.strip().lower()
+  if norm == 'none':
+    return None
+  if norm not in _SPATIAL_EXCHANGE_MODES:
+    raise ValueError(
+        f'Unknown spatial_exchange_symmetrize={mode!r}; expected None, '
+        f"'none', or one of {sorted(_SPATIAL_EXCHANGE_MODES)}."
+    )
+  return norm
+
+
+def _resolve_spatial_exchange_permutations(
+    nspins: Sequence[int],
+    mode: str,
+) -> Tuple[Tuple[Tuple[int, ...], float], ...]:
+  """Validates ``nspins`` for ``mode`` and returns ``((perm, parity), ...)``."""
+  norm = _normalize_spatial_exchange_mode(mode)
+  if norm is None:
+    raise ValueError(
+        'apply_spatial_exchange_symmetrization requires an active mode in '
+        f'{sorted(_SPATIAL_EXCHANGE_MODES)}, got {mode!r}.'
+    )
+  counts = tuple(int(n) for n in nspins)
+  n_ch = len(counts)
+  n_total = sum(counts)
+  starts = [0] + list(network_blocks.array_partitions(counts))
+  ident = list(range(n_total))
+
+  need_e = norm in ('e_singlet', 'e_triplet', 'eh_singlet')
+  need_h = norm in ('h_singlet', 'eh_singlet')
+
+  if need_e and not (n_ch in (2, 4, 6) and counts[0] == 1 and counts[1] == 1):
+    raise ValueError(
+        f"spatial_exchange_symmetrize='{norm}' requires len(nspins) in "
+        f'(2, 4, 6) with nspins[0] == nspins[1] == 1, got nspins={counts}.'
+    )
+  if need_h and not (n_ch in (4, 6) and counts[2] == 1 and counts[3] == 1):
+    raise ValueError(
+        f"spatial_exchange_symmetrize='{norm}' requires len(nspins) in "
+        f'(4, 6) with nspins[2] == nspins[3] == 1, got nspins={counts}.'
+    )
+
+  def _swap(seq: Sequence[int], i: int, j: int) -> Tuple[int, ...]:
+    out = list(seq)
+    out[i], out[j] = out[j], out[i]
+    return tuple(out)
+
+  if norm == 'e_singlet':
+    e0, e1 = starts[0], starts[1]
+    return ((tuple(ident), 1.0), (_swap(ident, e0, e1), 1.0))
+  if norm == 'e_triplet':
+    e0, e1 = starts[0], starts[1]
+    return ((tuple(ident), 1.0), (_swap(ident, e0, e1), -1.0))
+  if norm == 'h_singlet':
+    h0, h1 = starts[2], starts[3]
+    return ((tuple(ident), 1.0), (_swap(ident, h0, h1), 1.0))
+  # eh_singlet: {I, P_e, P_h, P_e P_h}
+  e0, e1, h0, h1 = starts[0], starts[1], starts[2], starts[3]
+  p_e = _swap(ident, e0, e1)
+  p_h = _swap(ident, h0, h1)
+  p_eh = _swap(p_e, h0, h1)
+  return (
+      (tuple(ident), 1.0),
+      (p_e, 1.0),
+      (p_h, 1.0),
+      (p_eh, 1.0),
+  )
+
+
+def _validate_spatial_exchange_symmetrization_options(
+    nspins: Sequence[int],
+    options: BaseNetworkOptions,
+) -> Optional[str]:
+  """Validates optional spatial exchange projection settings."""
+  norm = _normalize_spatial_exchange_mode(options.spatial_exchange_symmetrize)
+  if norm is None:
+    return None
+  if options.continuous_spin:
+    raise ValueError(
+        'spatial_exchange_symmetrize is not supported with '
+        'continuous_spin=True.'
+    )
+  if options.states:
+    raise ValueError(
+        'spatial_exchange_symmetrize is not supported with '
+        'excited states (states > 0).'
+    )
+  _resolve_spatial_exchange_permutations(nspins, norm)
+  return norm
+
+
+def apply_spatial_exchange_symmetrization(
+    single_apply: FermiNetLike,
+    nspins: Sequence[int],
+    ndim: int,
+    mode: str,
+    complex_output: bool = False,
+) -> FermiNetLike:
+  """Wraps ``single_apply`` with exact spatial exchange projection.
+
+  Projects ``Psi_theta`` onto the requested opposite-spin spatial exchange
+  symmetry sector by permuting ONLY particle spatial coordinates while holding
+  ``spins`` fixed:
+    - ``'e_singlet'``: ``(1 + P_e) / 2``
+    - ``'e_triplet'``: ``(1 - P_e) / 2``
+    - ``'h_singlet'``: ``(1 + P_h) / 2``
+    - ``'eh_singlet'``: ``(1 + P_e)(1 + P_h) / 4``
+
+  Combines ``(sign_m, logabs_m)`` in stabilized log-sign space compatible with
+  ``folx`` forward Laplacians, default Laplacians, reverse-mode AD, and KFAC.
+  """
+  perms = _resolve_spatial_exchange_permutations(nspins, mode)
+  n_total = sum(int(n) for n in nspins)
+  n_perms = len(perms)
+  perm_arr_np = np.asarray([p for p, _ in perms], dtype=np.int32)
+  parities_np = np.asarray([eta for _, eta in perms], dtype=np.float64)
+
+  def _sym_apply(
+      params,
+      pos: jnp.ndarray,
+      spins: jnp.ndarray,
+      atoms: jnp.ndarray,
+      charges: jnp.ndarray,
+  ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    pos_2d = jnp.reshape(pos, (n_total, ndim))
+    perm_arr = jnp.asarray(perm_arr_np, dtype=jnp.int32)
+    pos_perms = jnp.reshape(pos_2d[perm_arr], (n_perms,) + pos.shape)
+    signs, logabses = jax.vmap(
+        lambda p: single_apply(params, p, spins, atoms, charges), in_axes=0
+    )(pos_perms)
+    parities = jnp.asarray(parities_np, dtype=logabses.dtype)
+    max_log = jax.lax.stop_gradient(jnp.max(logabses))
+    safe_max_log = jnp.where(
+        jnp.isfinite(max_log), max_log, jnp.zeros_like(max_log)
+    )
+    scaled = jnp.exp(logabses - safe_max_log)
+    if complex_output:
+      re_sum = jnp.sum(parities * scaled * jnp.cos(signs)) / n_perms
+      im_sum = jnp.sum(parities * scaled * jnp.sin(signs)) / n_perms
+      mag_sq = re_sum * re_sum + im_sum * im_sum
+      is_zero = mag_sq == 0
+      safe_mag_sq = jnp.where(is_zero, jnp.ones_like(mag_sq), mag_sq)
+      safe_re = jnp.where(is_zero, jnp.ones_like(re_sum), re_sum)
+      safe_im = jnp.where(is_zero, jnp.zeros_like(im_sum), im_sum)
+      out_phase = jnp.where(
+          is_zero, jnp.zeros_like(re_sum), jnp.arctan2(safe_im, safe_re)
+      )
+      out_logabs = jnp.where(
+          is_zero,
+          jnp.full_like(safe_max_log, -jnp.inf),
+          0.5 * jnp.log(safe_mag_sq) + safe_max_log,
+      )
+      return out_phase, out_logabs
+
+    signs_sg = jax.lax.stop_gradient(signs)
+    val_sum = jnp.sum(parities * signs_sg * scaled) / n_perms
+    abs_sum = jnp.abs(val_sum)
+    is_zero = abs_sum == 0
+    safe_abs = jnp.where(is_zero, jnp.ones_like(abs_sum), abs_sum)
+    out_sign = jnp.where(is_zero, jnp.zeros_like(val_sum), jnp.sign(val_sum))
+    out_logabs = jnp.where(
+        is_zero,
+        jnp.full_like(safe_max_log, -jnp.inf),
+        jnp.log(safe_abs) + safe_max_log,
+    )
+    return out_sign, out_logabs
+
+  return _sym_apply  # pyrefly: ignore[bad-return]
+
+
 def make_fermi_net(
     nspins: Tuple[int, int],
     charges: jnp.ndarray,
@@ -2280,6 +2992,11 @@ def make_fermi_net(
     agp_use_two_electron_stream: bool = True,
     agp_pairing: str = 'interlayer',
     agp_two_electron_symmetric: bool = True,
+    agp_blocks: Optional[
+        Tuple[Tuple[Tuple[int, ...], Tuple[int, ...]], ...]
+    ] = None,
+    agp_geminal_residual: Optional[Mapping[str, Any]] = None,
+    spatial_exchange_symmetrize: Optional[str] = None,
 ) -> Network:
   """Creates functions for initializing parameters and evaluating ferminet.
 
@@ -2325,10 +3042,18 @@ def make_fermi_net(
     agp_use_two_electron_stream: If True (and agp=True), include the layer-L
       two-electron stream in the FermiNet geminal (Eq. (19) of Lou et al.,
       2024).
-    agp_pairing: Channel pairing mode when agp=True ('interlayer' or
-      'intralayer').
+    agp_pairing: Channel pairing mode when agp=True ('interlayer',
+      'intralayer', or 'eh').
     agp_two_electron_symmetric: If True (and agp=True with two-electron stream),
       symmetrize pair features as ``h_two[a, b] * h_two[b, a]^T``.
+    agp_blocks: Optional explicit AGP pairing block specification
+      ``((channels_a, channels_b), ...)`` overriding ``agp_pairing`` when not
+      None.
+    agp_geminal_residual: Optional configuration mapping for an additive
+      Jastrow-stripped Gaussian-mixture ``phi_1s(r^2)`` geminal residual basis.
+    spatial_exchange_symmetrize: Optional explicit spatial exchange projection
+      mode: ``None``/``'none'`` (disabled), ``'e_singlet'``, ``'e_triplet'``,
+      ``'h_singlet'``, or ``'eh_singlet'``.
 
   Returns:
     Network object containing init, apply, orbitals, options, where init and
@@ -2356,6 +3081,10 @@ def make_fermi_net(
     else:
       jastrow = jastrows.JastrowType[jastrow.upper()]
 
+  norm_spatial_exchange = _normalize_spatial_exchange_mode(
+      spatial_exchange_symmetrize
+  )
+
   options = FermiNetOptions(
       ndim=ndim,
       lattice=lattice,
@@ -2370,6 +3099,7 @@ def make_fermi_net(
       continuous_spin=continuous_spin,
       com_momentum=com_momentum,
       com_shifts=com_shifts,
+      spatial_exchange_symmetrize=norm_spatial_exchange,
       bias_orbitals=bias_orbitals,
       full_det=full_det,
       hidden_dims=hidden_dims,
@@ -2383,6 +3113,8 @@ def make_fermi_net(
       agp_use_two_electron_stream=agp_use_two_electron_stream,
       agp_pairing=agp_pairing,
       agp_two_electron_symmetric=agp_two_electron_symmetric,
+      agp_blocks=agp_blocks,
+      agp_geminal_residual=agp_geminal_residual,
   )
 
   if options.continuous_spin and not options.complex_output:
@@ -2394,17 +3126,20 @@ def make_fermi_net(
         'continuous_spin=True is not supported together with agp=True.'
     )
   com_sym = _validate_com_symmetrization_options(options)
+  spatial_exchange_mode = _validate_spatial_exchange_symmetrization_options(
+      nspins, options
+  )
 
   if options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL:
     if options.bias_orbitals:
       raise ValueError('Cannot bias orbitals w/STO envelope.')
 
   if options.agp:
-    agp_blocks = _resolve_agp_blocks(
-        nspins, options.full_det, options.agp_pairing
+    resolved_agp_blocks = _resolve_agp_blocks(
+        nspins, options.full_det, options.agp_pairing, options.agp_blocks
     )
     use_two_electron_stream = options.agp_use_two_electron_stream and any(
-        bool(a) and bool(b) for a, b in agp_blocks
+        bool(a) and bool(b) for a, b in resolved_agp_blocks
     )
     if (
         options.envelope.apply_type == envelopes.EnvelopeType.PRE_ORBITAL
@@ -2472,6 +3207,16 @@ def make_fermi_net(
       result = result[0], result[1] + params['state_scale']
     return result
 
+  base_apply: FermiNetLike = _single_apply  # pyrefly: ignore[bad-assignment]
+  if spatial_exchange_mode is not None:
+    base_apply = apply_spatial_exchange_symmetrization(
+        base_apply,
+        nspins=nspins,
+        ndim=options.ndim,
+        mode=spatial_exchange_mode,
+        complex_output=options.complex_output,
+    )
+
   def apply(
       params,
       pos: jnp.ndarray,
@@ -2493,10 +3238,10 @@ def make_fermi_net(
       of and log absolute of the network evaluated at x.
     """
     if com_sym is None:
-      return _single_apply(params, pos, spins, atoms, charges)
+      return base_apply(params, pos, spins, atoms, charges)
     kp_np, shifts_np = com_sym
     return apply_com_symmetrization(
-        lambda shifted_pos: _single_apply(
+        lambda shifted_pos: base_apply(
             params, shifted_pos, spins, atoms, charges
         ),
         pos,

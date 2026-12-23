@@ -182,6 +182,12 @@ def default() -> ml_collections.ConfigDict:
           # 2x2 symmetric positive-definite effective mass tensor on the active
           # moire layer. Defaults to False for 100% backward compatibility.
           'anisotropic': False,
+          # Opt-in flag identifying an intralayer (d = 0) electron-hole system
+          # (e.g. monolayer Rytova-Keldysh excitons, trions, biexcitons,
+          # Wigner-crystal exciton polarons, or intralayer charge-transfer moire
+          # excitons). Defaults to False for 100% backward compatibility with
+          # existing interlayer bilayer configs.
+          'intralayer': False,
           # number of spin up, spin-down electrons
           'electrons': tuple(),
           # Dimensionality.
@@ -285,6 +291,22 @@ def default() -> ml_collections.ConfigDict:
           'spin_move_width': 0.5,
           'spin_move_prob': 0.25,
           'joint_move_prob': 0.25,
+          # Opt-in detailed-balance-exact multi-scale paired MCMC for intralayer
+          # and mixed intra/interlayer exciton systems. Defaults to False for
+          # 100% backward compatibility with existing single-particle and
+          # legacy pair-hopping MCMC runs.
+          'multiscale_pair_mcmc': False,
+          'rel_move_prob': 0.25,
+          'com_move_prob': 0.25,
+          'unpaired_move_prob': 0.25,
+          'rel_move_width': 0.0,
+          'com_move_width': 0.0,
+          'unpaired_move_width': 0.0,
+          'pair_select_radius': 0.0,
+          'pair_select_radii': None,
+          'unpaired_bias': 10.0,
+          'particle_masses': None,
+          'n_electrons': None,
       },
       'network': {
           'network_type': 'ferminet',  # One of 'ferminet' or 'psiformer'.
@@ -300,6 +322,11 @@ def default() -> ml_collections.ConfigDict:
           # Bohr) for translation-symmetrized wavefunctions (Li et al. Eq. (9)).
           'com_momentum': None,
           'com_shifts': None,
+          # Optional exact spatial exchange symmetrization/antisymmetrization
+          # over opposite-spin carrier pairs for few-body singlet/triplet
+          # benchmarks ('e_singlet', 'e_triplet', 'h_singlet', or 'eh_singlet').
+          # Defaults to None for 100% backwards compatibility.
+          'spatial_exchange_symmetrize': None,
           # Config specific to original FermiNet architecture.
           # Only used if network_type is 'ferminet'.
           'ferminet': {
@@ -364,8 +391,21 @@ def default() -> ml_collections.ConfigDict:
               #   there is only a single pair of channels, so both modes pair
               #   channel 0 with channel 1; use a 4-tuple for bilayers where
               #   intra- vs inter-layer pairing must be distinguished.
+              # - 'eh': pairs electron channels against all hole channels across
+              #   2-, 3-, 4-, or 6-channel systems (including 3-species / 2-sheet
+              #   mixed intra+interlayer probes).
               # Ignored when agp=False.
               'agp_pairing': 'interlayer',
+              # Optional explicit AGP block pairing specification overriding
+              # agp_pairing (tuple of ((active_a...), (active_b...)) blocks).
+              # Defaults to None for full backward compatibility.
+              'agp_blocks': None,
+              # Optional additive smooth Gaussian-mixture 1s geminal residual
+              # specification (e.g. from exciton_reference.fit_stripped_1s_gaussians)
+              # for initializing AGP around isolated exciton wavefunctions without
+              # double-counting Jastrow coalescence or locking an exponential
+              # envelope. Defaults to None for full backward compatibility.
+              'agp_geminal_residual': None,
               # When agp=True and agp_use_two_electron_stream=True, symmetrize
               # the two-electron pair-feature term as h^{L,ab}_{ij} * h^{L,ba}_{ji}
               # (Lou et al. 2024 Eq. (19)) if True, or use the raw directed
@@ -390,7 +430,8 @@ def default() -> ml_collections.ConfigDict:
           # If true, determinants are dense rather than block-sparse
           'full_det': True,
           # If specified, include a pre-determinant Jastrow factor.
-          # One of 'default' (use network_type default), 'none', or 'simple_ee'.
+          # One of 'default' (use network_type default), 'none', 'simple_ee',
+          # 'bilayer', or 'rytova_keldysh'.
           'jastrow': 'default',
           # If true, rescale the inputs so they grow as log(|r|)
           'rescale_inputs': False,
@@ -484,6 +525,9 @@ def resolve(cfg):
       # This makes the ConfigDict object serialisable.
       if callable(cfg.system.set_molecule):  # pyrefly: ignore[missing-attribute]
         cfg.system.set_molecule = cfg.system.set_molecule.__name__  # pyrefly: ignore[missing-attribute]
+  if 'exciton' in cfg.system and cfg.system.exciton is not None:
+    from ferminet.configs import intralayer_exciton  # pylint: disable=g-import-not-at-top
+    cfg = intralayer_exciton.sync_exciton_config(cfg)
   cfg = moire_geometry.apply_moire_anisotropic_config(cfg)
   cfg = moire_geometry.apply_moire_unit_cell_config(cfg)
   cfg = moire_geometry.apply_moire_energy_scale_config(cfg)

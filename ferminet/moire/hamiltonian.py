@@ -141,7 +141,7 @@ def _particle_inverse_mass_blocks(
   if len(block_counts) == 2:
     if mass_tensor_q3 is not None:
       raise ValueError(
-          'mass_tensor_q3 requires a 3-valley (6-channel) nspins tuple, '
+          'mass_tensor_q3 requires a 3-block (3- or 6-channel) nspins tuple, '
           f'got nspins={nspins}.'
       )
     n_e, n_h = block_counts
@@ -199,7 +199,7 @@ def _particle_inverse_mass_blocks(
       m0_scalar = float(masses_seq[0])
       m1_scalar = float(masses_seq[1])
       m2_scalar = float(masses_seq[2])
-    elif len(masses_seq) == 6:
+    elif len(nspins) == 6 and len(masses_seq) == 6:
       if mass_tensor_e is None and not np.isclose(
           masses_seq[0], masses_seq[1], rtol=1e-12, atol=0.0
       ):
@@ -225,9 +225,10 @@ def _particle_inverse_mass_blocks(
       m1_scalar = float(masses_seq[2])
       m2_scalar = float(masses_seq[4])
     else:
+      allowed = '3 (mass_e, mass_h, mass_q3) or 6' if len(nspins) == 6 else '3 (mass_e, mass_h, mass_q3)'
       raise ValueError(
-          f'For 6-channel nspins ({nspins}), masses must have length 3 '
-          f'(mass_e, mass_h, mass_q3) or 6, got {masses}.'
+          f'For {len(nspins)}-channel 3-block nspins ({nspins}), masses must '
+          f'have length {allowed}, got {masses}.'
       )
 
     w_e, s_e = _inverse_and_inv_sqrt_mass_2d(
@@ -261,7 +262,7 @@ def _particle_inverse_mass_blocks(
   else:
     raise ValueError(
         'Anisotropic kinetic energy supports at most 3 carrier blocks '
-        f'(2, 4, or 6 spin channels), got {len(block_counts)} blocks from '
+        f'(2, 3, 4, or 6 spin channels), got {len(block_counts)} blocks from '
         f'nspins={nspins}.'
     )
 
@@ -392,7 +393,10 @@ def _make_anisotropic_kinetic_energy(
             params, pos + delta_pos, data.spins, data.atoms, data.charges
         )
 
-      f_wrapped = folx.forward_laplacian(f_closure, sparsity_threshold=6)
+      sparsity_threshold = 6 if pos.shape[0] > 6 else 0
+      f_wrapped = folx.forward_laplacian(
+          f_closure, sparsity_threshold=sparsity_threshold
+      )
       output = f_wrapped(zeros)
       result = -(
           output[1].laplacian + jnp.sum(output[1].jacobian.dense_array ** 2)
@@ -412,16 +416,17 @@ def _make_anisotropic_kinetic_energy(
   )
 
 def _coordinate_inverse_masses(
-    nspins: Sequence[int], #Number of each species, vector of length 2, 4, or 6.
+    nspins: Sequence[int], #Number of each species, vector of length 2, 3, 4, or 6.
     masses: Sequence[float], #Masses of each species or per carrier block.
     ndim: int = 2,
 ) -> np.ndarray:
     """Builds per-coordinate inverse-mass weights ``1 / m_alpha^*``.
     Note nspins below is essentially the number of different particle species, with different spins counting as different species.
 
-    Supports 2-channel ``(n_e, n_h)``, 4-channel ``(n_e_up, n_e_down, n_h_up,
-    n_h_down)``, and 6-channel (3-valley) ``nspins``. When ``len(nspins) >= 4``
-    and ``len(nspins) == 2 * len(masses)``, each carrier-block mass is
+    Supports 2-channel ``(n_e, n_h)``, 3-channel ``(n_0, n_1, n_2)``,
+    4-channel ``(n_e_up, n_e_down, n_h_up, n_h_down)``, and 6-channel
+    (3-block) ``nspins``. When ``len(nspins) >= 4`` and
+    ``len(nspins) == 2 * len(masses)``, each carrier-block mass is
     automatically expanded across its two spin channels.
 
     e.g. For four channels, the outputs is shaped 2*(N_e_up + N_e_down + N_h_up + N_h_down) like (1/m_e, 1/m_e ,....., 1/m_h, 1/m_h....) with factor two because it's outputing one for x and y coordinates
@@ -442,8 +447,8 @@ def _coordinate_inverse_masses(
         )
         
     for m in masses:
-        if m <= 0.0:
-            raise ValueError(f'Effective masses must be positive, got {masses}.')
+        if isinstance(m, (bool, np.bool_)) or not np.isfinite(float(m)) or float(m) <= 0.0:
+            raise ValueError(f'Effective masses must be finite and positive, got {masses}.')
     counts = [
         geometry.validate_nonnegative_int(n, 'nspins entry') * ndim_int
         for n in nspins
@@ -591,7 +596,10 @@ def local_kinetic_energy(
           params, y * scale, data.spins, data.atoms, data.charges
       )
       #Note d^2/dy^2 = 1/m d^2/dR^2
-      f_wrapped = folx.forward_laplacian(f_closure, sparsity_threshold=6) #sparsity_threshold settings follow ferminet/hamiltonian.py
+      sparsity_threshold = 6 if pos.shape[0] > 6 else 0
+      f_wrapped = folx.forward_laplacian(
+          f_closure, sparsity_threshold=sparsity_threshold
+      ) #sparsity_threshold settings follow ferminet/hamiltonian.py (disabled when 2*N <= 6 to avoid folx traced x0_idx error)
       output = f_wrapped(scaled_pos) 
       # forward_laplacian augments each output of the original function with its derivatives
       # so since f returns (sign_or_phase, logabs), output has output[0] for sign or phase derivatives and output[1] for log|phi| derivatives
@@ -938,6 +946,9 @@ def _make_anisotropic_moire_potential(
     fourier_amps_q3: Optional[Sequence[float] | geometry.Array] = None,
     fourier_phases_q3: Optional[ScalarOrSequence] = None,
     fourier_const_q3: float = 0.0,
+    lat_q3: Optional[geometry.Array] = None,
+    v_q3: ScalarOrSequence = 0.0,
+    phi_q3: ScalarOrSequence = 0.0,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
   """Builds anisotropic (1st-shell and/or multi-harmonic Fourier) moire potential."""
   fc_e = float(fourier_const_e)
@@ -958,6 +969,9 @@ def _make_anisotropic_moire_potential(
     )
   v_e_vec, phi_e_vec = resolve_anisotropic_moire_potential_params(v_e, phi_e)
   v_h_vec, phi_h_vec = resolve_anisotropic_moire_potential_params(v_h, phi_h)
+  v_q3_vec, phi_q3_vec = resolve_anisotropic_moire_potential_params(
+      v_q3, phi_q3
+  )
   fg_e, fa_e, fp_e = _prepare_fourier_layer_inputs(
       'e', sim_lat, fourier_gvectors_e, fourier_amps_e, fourier_phases_e, gvector_units
   )
@@ -969,6 +983,7 @@ def _make_anisotropic_moire_potential(
   )
   has_v1_e = bool(np.any(v_e_vec != 0.0))
   has_v1_h = bool(np.any(v_h_vec != 0.0))
+  has_v1_q3 = bool(np.any(v_q3_vec != 0.0))
   has_f_e = bool((fa_e is not None and np.any(fa_e != 0.0)) or fc_e != 0.0)
   has_f_h = bool((fa_h is not None and np.any(fa_h != 0.0)) or fc_h != 0.0)
   has_v_e = has_v1_e or has_f_e
@@ -1034,6 +1049,16 @@ def _make_anisotropic_moire_potential(
   else:
     g_h = np.zeros((3, 2), dtype=np.float64)
 
+  if has_v1_q3:
+    lat_q3_use = sim_lat if lat_q3 is None else lat_q3
+    geometry.validate_commensurate(lat_q3_use, sim_lat)
+    g_q3 = np.asarray(
+        geometry.anisotropic_first_shell_gvectors(lat_q3_use), dtype=np.float64
+    )
+    geometry.validate_gvectors_commensurate(g_q3, sim_lat)
+  else:
+    g_q3 = np.zeros((3, 2), dtype=np.float64)
+
   def moire_potential_fn(positions: jnp.ndarray) -> jnp.ndarray:
     coords = jnp.reshape(positions, (n_e + n_h + n_q3, 2))
     pos_e = coords[:n_e]
@@ -1074,11 +1099,18 @@ def _make_anisotropic_moire_potential(
       )
     elif fc_h != 0.0:
       pot_h = pot_h + jnp.asarray(fc_h * float(n_h), dtype=positions.dtype)
-    if n_q3 == 0 and fg_q3 is None and fc_q3 == 0.0:
+    if n_q3 == 0 and not has_v1_q3 and fg_q3 is None and fc_q3 == 0.0:
       return pot_e + pot_h
     pos_q3 = coords[n_e + n_h :]
+    pot_q3 = anisotropic_single_species_moire_potential(
+        pos_q3,
+        g_q3,
+        amplitude=v_q3_vec,
+        phase=phi_q3_vec,
+        offset=offset_q3_use,
+    )
     if fg_q3 is not None and fa_q3 is not None:
-      pot_q3 = fourier_single_species_moire_potential(
+      pot_q3 = pot_q3 + fourier_single_species_moire_potential(
           pos_q3,
           fg_q3,
           amplitudes=fa_q3,
@@ -1087,8 +1119,8 @@ def _make_anisotropic_moire_potential(
           constant=fc_q3,
       )
     elif fc_q3 != 0.0:
-      pot_q3 = jnp.asarray(fc_q3 * float(n_q3), dtype=positions.dtype)
-    else:
+      pot_q3 = pot_q3 + jnp.asarray(fc_q3 * float(n_q3), dtype=positions.dtype)
+    elif not has_v1_q3:
       return pot_e + pot_h
     return pot_e + pot_h + pot_q3
 
@@ -1129,38 +1161,46 @@ def make_moire_potential(
     fourier_amps_q3: Optional[Sequence[float] | geometry.Array] = None,
     fourier_phases_q3: Optional[ScalarOrSequence] = None,
     fourier_const_q3: float = 0.0,
+    v_q3: ScalarOrSequence = 0.0,
+    phi_q3: ScalarOrSequence = 0.0,
+    moire_lattice_q3: Optional[geometry.Array] = None,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
-  """Builds a callable evaluating the electron + hole (or multi-valley) moire potential energy.
+  """Builds a callable evaluating the electron + hole (or multi-block) moire potential energy.
 
-  Validates that both the electron and hole primitive moire lattices are
-  commensurate with ``simulation_lattice``.
+  Validates that all active primitive moire lattices are commensurate with
+  ``simulation_lattice``.
 
   Args:
-    nspins: Tuple of particle counts (2, 4, or 6 spin/valley channels).
+    nspins: Tuple of particle counts (2, 3, 4, or 6 spin/valley/species
+      channels).
     simulation_lattice: Shape ``(2, 2)`` simulation supercell matrix (columns).
     moire_lattice: Default ``(2, 2)`` primitive moire lattice (columns) shared
-      by both layers if ``moire_lattice_e`` / ``moire_lattice_h`` are not given.
-    moire_lattice_e: Optional ``(2, 2)`` primitive moire lattice for electrons.
-    moire_lattice_h: Optional ``(2, 2)`` primitive moire lattice for holes.
-    v_e: Electron moire potential amplitude in Hartree.
-    v_h: Hole moire potential amplitude in Hartree.
-    phi_e: Electron moire phase in radians.
-    phi_h: Hole moire phase in radians.
-    offset_e: Electron moire spatial offset ``(x_0, y_0)`` in Bohr.
-    offset_h: Hole moire spatial offset ``(x_0, y_0)`` in Bohr.
+      by all blocks if per-block lattices are not given.
+    moire_lattice_e: Optional ``(2, 2)`` primitive moire lattice for block 0.
+    moire_lattice_h: Optional ``(2, 2)`` primitive moire lattice for block 1.
+    v_e: Block-0 moire potential amplitude in Hartree.
+    v_h: Block-1 moire potential amplitude in Hartree.
+    phi_e: Block-0 moire phase in radians.
+    phi_h: Block-1 moire phase in radians.
+    offset_e: Block-0 moire spatial offset ``(x_0, y_0)`` in Bohr.
+    offset_h: Block-1 moire spatial offset ``(x_0, y_0)`` in Bohr.
     anisotropic: If ``True``, enables anisotropic first-shell / multi-harmonic
       Fourier moire potentials (including optional 3-valley Q3 support).
     moire_gvectors: Optional ``(3, 2)`` first-shell reciprocal triad for the
       active moire layer (requires ``anisotropic=True``).
-    moire_gvectors_e: Optional ``(3, 2)`` electron first-shell reciprocal triad.
-    moire_gvectors_h: Optional ``(3, 2)`` hole first-shell reciprocal triad.
+    moire_gvectors_e: Optional ``(3, 2)`` block-0 first-shell reciprocal triad.
+    moire_gvectors_h: Optional ``(3, 2)`` block-1 first-shell reciprocal triad.
     gvector_units: Units of ``moire_gvectors*`` (``'bohr^-1'``, ``'nm^-1'``, or
       ``'angstrom^-1'``).
-    offset_q3: Third-valley (Q3) moire spatial offset ``(x_0, y_0)`` in Bohr.
+    offset_q3: Block-2 (Q3 / third species) moire spatial offset ``(x_0, y_0)``
+      in Bohr.
     fourier_gvectors_q3: Optional ``(M, 2)`` Q3 Fourier reciprocal wavevectors.
     fourier_amps_q3: Optional length-``M`` Q3 Fourier cosine amplitudes (Ha).
     fourier_phases_q3: Optional Q3 Fourier cosine phases (radians).
     fourier_const_q3: Optional per-particle Q3 constant potential offset (Ha).
+    v_q3: Block-2 moire potential amplitude in Hartree.
+    phi_q3: Block-2 moire phase in radians.
+    moire_lattice_q3: Optional ``(2, 2)`` primitive moire lattice for block 2.
 
   Returns:
     Callable ``moire_fn(positions) -> scalar`` returning total moire potential
@@ -1175,7 +1215,7 @@ def make_moire_potential(
   else:
     raise ValueError(
         'make_moire_potential supports 2 or 3 carrier blocks '
-        f'(2, 4, or 6 spin channels), got {len(block_counts)} blocks from '
+        f'(2, 3, 4, or 6 spin channels), got {len(block_counts)} blocks from '
         f'nspins={nspins}.'
     )
   sim_lat = geometry.validate_lattice_2d(
@@ -1186,6 +1226,7 @@ def make_moire_potential(
   default_moire = sim_lat if moire_lattice is None else moire_lattice
   lat_e = default_moire if moire_lattice_e is None else moire_lattice_e
   lat_h = default_moire if moire_lattice_h is None else moire_lattice_h
+  lat_q3 = default_moire if moire_lattice_q3 is None else moire_lattice_q3
 
   offset_e_arr = np.asarray(offset_e, dtype=np.float64)
   offset_h_arr = np.asarray(offset_h, dtype=np.float64)
@@ -1224,8 +1265,7 @@ def make_moire_potential(
 
   if not anisotropic:
     if (
-        len(block_counts) > 2
-        or moire_gvectors is not None
+        moire_gvectors is not None
         or moire_gvectors_e is not None
         or moire_gvectors_h is not None
         or fourier_gvectors_e is not None
@@ -1242,11 +1282,12 @@ def make_moire_potential(
         not in ('bohr^-1', 'bohr**-1', '1/bohr', 'bohr_inv', 'au', 'a.u.')
     ):
       raise ValueError(
-          'moire_gvectors, fourier_*_e/h/q2/q3, >2 carrier blocks, and '
-          'non-default gvector_units require anisotropic=True.'
+          'moire_gvectors, fourier_*_e/h/q2/q3, and non-default gvector_units '
+          'require anisotropic=True.'
       )
     v_e_arr, phi_e_arr = resolve_moire_potential_params(v_e, phi_e)
     v_h_arr, phi_h_arr = resolve_moire_potential_params(v_h, phi_h)
+    v_q3_arr, phi_q3_arr = resolve_moire_potential_params(v_q3, phi_q3)
 
     if np.any(v_e_arr != 0.0):
       geometry.validate_commensurate(lat_e, sim_lat)
@@ -1266,10 +1307,20 @@ def make_moire_potential(
     else:
       gvecs_h = np.zeros((len(v_h_arr), 3, 2), dtype=np.float64)
 
+    has_v_q3 = bool(np.any(v_q3_arr != 0.0))
+    if has_v_q3:
+      geometry.validate_commensurate(lat_q3, sim_lat)
+      gvecs_q3 = np.asarray(
+          geometry.moire_harmonic_shells(lat_q3, num_shells=len(v_q3_arr)),
+          dtype=np.float64,
+      )
+    else:
+      gvecs_q3 = np.zeros((len(v_q3_arr), 3, 2), dtype=np.float64)
+
     def moire_potential_fn(positions: jnp.ndarray) -> jnp.ndarray:
-      coords = jnp.reshape(positions, (n_e + n_h, 2))
+      coords = jnp.reshape(positions, (n_e + n_h + n_q3, 2))
       pos_e = coords[:n_e]
-      pos_h = coords[n_e:]
+      pos_h = coords[n_e : n_e + n_h]
       pot_e = single_species_moire_potential(
           pos_e,
           gvecs_e,
@@ -1284,7 +1335,17 @@ def make_moire_potential(
           phase=phi_h_arr,
           offset=offset_h_arr,
       )
-      return pot_e + pot_h
+      if n_q3 == 0 or not has_v_q3:
+        return pot_e + pot_h
+      pos_q3 = coords[n_e + n_h :]
+      pot_q3 = single_species_moire_potential(
+          pos_q3,
+          gvecs_q3,
+          amplitude=v_q3_arr,
+          phase=phi_q3_arr,
+          offset=offset_q3_arr,
+      )
+      return pot_e + pot_h + pot_q3
 
     return moire_potential_fn
 
@@ -1318,6 +1379,9 @@ def make_moire_potential(
       fourier_amps_q3=fourier_amps_q3,
       fourier_phases_q3=fourier_phases_q3,
       fourier_const_q3=fourier_const_q3,
+      lat_q3=lat_q3,
+      v_q3=v_q3,
+      phi_q3=phi_q3,
   )
 
 
@@ -1351,6 +1415,7 @@ def _resolve_local_energy_mass_tensors(
     mass_tensor_q3: Optional[geometry.Array] = None,
     fourier_amps_q3: Optional[Sequence[float] | geometry.Array] = None,
     fourier_const_q3: float = 0.0,
+    v_q3: ScalarOrSequence = 0.0,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
   """Validates and routes carrier mass tensors for ``local_energy``."""
   if not anisotropic:
@@ -1376,10 +1441,14 @@ def _resolve_local_energy_mass_tensors(
       eff_fa_h is not None
       and np.any(np.asarray(eff_fa_h, dtype=np.float64) != 0.0)
   )
-  has_v_q3 = bool(
-      fourier_amps_q3 is not None
-      and np.any(np.asarray(fourier_amps_q3, dtype=np.float64) != 0.0)
-  ) or (float(fourier_const_q3) != 0.0)
+  has_v_q3 = (
+      bool(np.any(np.asarray(v_q3, dtype=np.float64) != 0.0))
+      or bool(
+          fourier_amps_q3 is not None
+          and np.any(np.asarray(fourier_amps_q3, dtype=np.float64) != 0.0)
+      )
+      or (float(fourier_const_q3) != 0.0)
+  )
 
   mt_gen = (
       geometry.validate_mass_tensor_2d(mass_tensor, name='mass_tensor')
@@ -1431,6 +1500,146 @@ def _resolve_local_energy_mass_tensors(
           'specify mass_tensor_e or mass_tensor_h (or non-zero v_e / v_h).'
       )
   return mt_e, mt_h
+
+
+_VALID_INTERACTION_TYPES = ('coulomb', 'rytova_keldysh', 'rk', 'two_sheet_rk')
+
+
+def _validate_nonneg_float(value: object, name: str) -> float:
+  """Validates that ``value`` is a finite non-negative float (not bool)."""
+  if isinstance(value, (bool, np.bool_)):
+    raise ValueError(f'{name} must be a non-negative float, got {value!r}.')
+  try:
+    fval = float(value)  # type: ignore[arg-type]
+  except (TypeError, ValueError) as exc:
+    raise ValueError(
+        f'{name} must be a non-negative float, got {value!r}.'
+    ) from exc
+  if not np.isfinite(fval) or fval < 0.0:
+    raise ValueError(f'{name} must be finite and >= 0, got {value!r}.')
+  return fval
+
+
+def _validate_pair_nonneg_floats(
+    values: object, name: str
+) -> Tuple[float, float]:
+  """Validates a length-2 sequence of finite non-negative floats."""
+  if isinstance(values, (str, bytes)) or not hasattr(values, '__len__'):
+    raise ValueError(f'{name} must be a length-2 sequence, got {values!r}.')
+  seq = list(values)  # type: ignore[arg-type]
+  if len(seq) != 2:
+    raise ValueError(f'{name} must have length 2, got {values!r}.')
+  return (
+      _validate_nonneg_float(seq[0], f'{name}[0]'),
+      _validate_nonneg_float(seq[1], f'{name}[1]'),
+  )
+
+
+def _resolve_interaction_config(
+    interaction_type: str,
+    intralayer: bool,
+    interlayer_distance: float,
+    dielectric_constant: float,
+    screening_length: float,
+    screening_lengths: Optional[Sequence[float]],
+    r_star: Optional[float],
+    r_stars: Optional[Sequence[float]],
+    rk_ewald_gmax: int,
+    rk_rc_fraction: float,
+    block_layers: Optional[Sequence[int]] = None,
+) -> Tuple[str, float, Optional[Tuple[float, float]]]:
+  """Validates and resolves interaction kernel type and RK screening lengths."""
+  if not isinstance(interaction_type, str):
+    raise ValueError(
+        f'interaction_type must be a string in {_VALID_INTERACTION_TYPES}, '
+        f'got {interaction_type!r}.'
+    )
+  interaction_key = interaction_type.strip().lower()
+  if interaction_key not in _VALID_INTERACTION_TYPES:
+    raise ValueError(
+        f'Unsupported interaction_type={interaction_type!r}. '
+        f'Expected one of {_VALID_INTERACTION_TYPES}.'
+    )
+
+  if isinstance(dielectric_constant, (bool, np.bool_)):
+    raise ValueError(
+        'dielectric_constant must be a positive float, got '
+        f'{dielectric_constant!r}.'
+    )
+  eps_val = float(dielectric_constant)
+  if not np.isfinite(eps_val) or eps_val <= 0.0:
+    raise ValueError(
+        f'dielectric_constant must be finite and > 0, got '
+        f'{dielectric_constant!r}.'
+    )
+
+  d_val = _validate_nonneg_float(interlayer_distance, 'interlayer_distance')
+  is_intralayer = bool(intralayer)
+  if is_intralayer and d_val != 0.0 and block_layers is None:
+    raise ValueError(
+        'intralayer=True requires interlayer_distance == 0.0 unless explicit '
+        'all-zero block_layers are provided, '
+        f'got interlayer_distance={interlayer_distance!r}.'
+    )
+
+  r0_val = _validate_nonneg_float(screening_length, 'screening_length')
+  if r_star is not None:
+    r_star_val = _validate_nonneg_float(r_star, 'r_star')
+    if r0_val > 0.0:
+      raise ValueError(
+          'Specify at most one of screening_length > 0 or r_star, not both '
+          f'(got screening_length={screening_length!r}, r_star={r_star!r}).'
+      )
+    r0_val = r_star_val / eps_val
+
+  resolved_r0s: Optional[Tuple[float, float]] = None
+  if screening_lengths is not None:
+    resolved_r0s = _validate_pair_nonneg_floats(
+        screening_lengths, 'screening_lengths'
+    )
+  if r_stars is not None:
+    if resolved_r0s is not None:
+      raise ValueError(
+          'Specify at most one of screening_lengths or r_stars, not both.'
+      )
+    rs0, rs1 = _validate_pair_nonneg_floats(r_stars, 'r_stars')
+    resolved_r0s = (rs0 / eps_val, rs1 / eps_val)
+
+  if resolved_r0s is not None and (r0_val > 0.0 or r_star is not None):
+    raise ValueError(
+        'Specify either scalar screening_length/r_star or per-sheet '
+        'screening_lengths/r_stars, not both.'
+    )
+
+  if (
+      is_intralayer
+      and interaction_key == 'coulomb'
+      and (r0_val > 0.0 or resolved_r0s is not None)
+  ):
+    resolved_interaction = 'rytova_keldysh'
+  else:
+    resolved_interaction = interaction_key
+
+  if resolved_interaction == 'coulomb' and (
+      r0_val > 0.0 or resolved_r0s is not None
+  ):
+    raise ValueError(
+        'Non-zero screening_length/r_star or screening_lengths/r_stars '
+        "requires interaction_type in ('rytova_keldysh', 'rk', 'two_sheet_rk') "
+        'or intralayer=True.'
+    )
+
+  if resolved_interaction != 'coulomb':
+    gmax_int = geometry.validate_nonnegative_int(rk_ewald_gmax, 'rk_ewald_gmax')
+    if gmax_int < 1:
+      raise ValueError(f'rk_ewald_gmax must be >= 1, got {rk_ewald_gmax!r}.')
+    rc_val = _validate_nonneg_float(rk_rc_fraction, 'rk_rc_fraction')
+    if rc_val <= 0.0:
+      raise ValueError(
+          f'rk_rc_fraction must be > 0, got {rk_rc_fraction!r}.'
+      )
+
+  return resolved_interaction, r0_val, resolved_r0s
 
 
 def local_energy(
@@ -1494,6 +1703,19 @@ def local_energy(
     fourier_amps_q3: Optional[Sequence[float] | geometry.Array] = None,
     fourier_phases_q3: Optional[ScalarOrSequence] = None,
     fourier_const_q3: float = 0.0,
+    intralayer: bool = False,
+    interaction_type: str = 'coulomb',
+    screening_length: float = 0.0,
+    screening_lengths: Optional[Sequence[float]] = None,
+    r_star: Optional[float] = None,
+    r_stars: Optional[Sequence[float]] = None,
+    rk_ewald_gmax: int = 20,
+    rk_rc_fraction: float = 0.45,
+    block_charges: Optional[Sequence[float]] = None,
+    block_layers: Optional[Sequence[int]] = None,
+    v_q3: ScalarOrSequence = 0.0,
+    phi_q3: ScalarOrSequence = 0.0,
+    moire_lattice_q3: Optional[geometry.Array] = None,
 ) -> hamiltonian.LocalEnergy:
   """Creates the local energy function for a 2D electron-hole moire bilayer.
 
@@ -1553,6 +1775,26 @@ def local_energy(
     fourier_amps_q3: Optional length-``M`` Q3 Fourier cosine amplitudes (Ha).
     fourier_phases_q3: Optional Q3 Fourier cosine phases (radians).
     fourier_const_q3: Optional per-particle Q3 constant potential offset (Ha).
+    intralayer: If ``True``, configures single-sheet (``d = 0``) intralayer
+      electrostatics and auto-promotes ``interaction_type='coulomb'`` to
+      ``'rytova_keldysh'`` whenever a screening length is specified.
+    interaction_type: Pairwise interaction kernel (``'coulomb'``,
+      ``'rytova_keldysh'``, ``'rk'``, or ``'two_sheet_rk'``).
+    screening_length: Rytova-Keldysh screening length ``r_0`` in Bohr.
+    screening_lengths: Optional per-sheet pair ``(r_{0,0}, r_{0,1})`` in Bohr
+      for two-sheet polarizable Rytova-Keldysh electrostatics.
+    r_star: Optional bare 2D polarizability length ``r_* = 2*pi*chi_{2D}`` in
+      Bohr (converted to ``screening_length = r_star / dielectric_constant``).
+    r_stars: Optional per-sheet pair ``(r_{*,0}, r_{*,1})`` in Bohr (converted
+      to ``screening_lengths = tuple(rs / dielectric_constant)``).
+    rk_ewald_gmax: Reciprocal-space cutoff index for Rytova-Keldysh Ewald sum.
+    rk_rc_fraction: Real-space splitting cutoff fraction for Rytova-Keldysh
+      Ewald sum.
+    block_charges: Optional per-block electric charges (finite non-zero floats).
+    block_layers: Optional per-block sheet indices (integers in ``(0, 1)``).
+    v_q3: Block-2 moire potential amplitude in Hartree.
+    phi_q3: Block-2 moire phase in radians.
+    moire_lattice_q3: Optional ``(2, 2)`` primitive moire lattice for block 2.
 
   Returns:
     Callable ``_e_l(params, key, data) -> (total_energy, None)``.
@@ -1587,8 +1829,35 @@ def local_energy(
       mass_tensor_q3=mass_tensor_q3,
       fourier_amps_q3=fourier_amps_q3,
       fourier_const_q3=fourier_const_q3,
+      v_q3=v_q3,
   )
   mt_q3 = _validate_q3_mass_tensor(bool(anisotropic), mass_tensor_q3)
+
+  resolved_interaction, resolved_screening_length, resolved_screening_lengths = (
+      _resolve_interaction_config(
+          interaction_type=interaction_type,
+          intralayer=bool(intralayer),
+          interlayer_distance=interlayer_distance,
+          dielectric_constant=dielectric_constant,
+          screening_length=screening_length,
+          screening_lengths=screening_lengths,
+          r_star=r_star,
+          r_stars=r_stars,
+          rk_ewald_gmax=rk_ewald_gmax,
+          rk_rc_fraction=rk_rc_fraction,
+          block_layers=block_layers,
+      )
+  )
+  resolved_charges, resolved_layers = (
+      geometry.resolve_carrier_block_electrostatics(
+          nspins=nspins,
+          block_charges=block_charges,
+          block_layers=block_layers,
+          same_charge_valleys=same_charge_valleys,
+          interlayer_distance=interlayer_distance,
+          intralayer=bool(intralayer),
+      )
+  )
 
   if lattice is None:
     if (
@@ -1615,9 +1884,15 @@ def local_energy(
     else:
       lattice = np.eye(2)  # supercell lattice
 
+  block_counts = geometry.carrier_block_counts(nspins)
   if masses is not None:
     species_masses = tuple(masses)
-  elif len(geometry.carrier_block_counts(nspins)) == 3:
+  elif len(block_counts) == 3:
+    if block_charges is not None and mass_q3 is None and mt_q3 is None:
+      raise ValueError(
+          'When block_charges is specified for a 3-block system and masses '
+          'is None, mass_q3 (or mass_tensor_q3) must be provided explicitly.'
+      )
     species_masses = (mass_e, mass_h, mass_e if mass_q3 is None else mass_q3)
   else:
     species_masses = (mass_e, mass_h)
@@ -1669,20 +1944,48 @@ def local_energy(
       fourier_amps_q3=fourier_amps_q3,
       fourier_phases_q3=fourier_phases_q3,
       fourier_const_q3=fourier_const_q3,
+      v_q3=v_q3,
+      phi_q3=phi_q3,
+      moire_lattice_q3=moire_lattice_q3,
   )
 
-  coulomb_pot_fn = moire_ewald.make_bilayer_ewald_potential(
-      lattice=lattice,
-      nspins=nspins,
-      interlayer_distance=interlayer_distance,
-      dielectric_constant=dielectric_constant,
-      ewald_gmax=ewald_gmax,
-      nlatvec=nlatvec,
-      alpha=ewald_alpha,
-      include_capacitor=include_capacitor,
-      allow_charged_capacitor=allow_charged_capacitor,
-      same_charge_valleys=same_charge_valleys,
-  )
+  if resolved_interaction == 'coulomb':
+    coulomb_kwargs = dict(
+        lattice=lattice,
+        nspins=nspins,
+        interlayer_distance=interlayer_distance,
+        dielectric_constant=dielectric_constant,
+        ewald_gmax=ewald_gmax,
+        nlatvec=nlatvec,
+        alpha=ewald_alpha,
+        include_capacitor=include_capacitor,
+        allow_charged_capacitor=allow_charged_capacitor,
+        same_charge_valleys=same_charge_valleys,
+    )
+    if (
+        block_charges is not None
+        or block_layers is not None
+        or bool(intralayer)
+    ):
+      coulomb_kwargs['block_charges'] = resolved_charges
+      coulomb_kwargs['block_layers'] = resolved_layers
+    coulomb_pot_fn = moire_ewald.make_bilayer_ewald_potential(**coulomb_kwargs)
+  else:
+    coulomb_pot_fn = moire_ewald.make_rytova_keldysh_ewald_potential(
+        lattice=lattice,
+        nspins=nspins,
+        interlayer_distance=interlayer_distance,
+        dielectric_constant=dielectric_constant,
+        screening_length=resolved_screening_length,
+        screening_lengths=resolved_screening_lengths,
+        ewald_gmax=rk_ewald_gmax,
+        rc_fraction=rk_rc_fraction,
+        include_capacitor=include_capacitor,
+        allow_charged_capacitor=allow_charged_capacitor,
+        same_charge_valleys=same_charge_valleys,
+        block_charges=resolved_charges,
+        block_layers=resolved_layers,
+    )
 
   def _e_l(
       params: networks.ParamTree,

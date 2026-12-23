@@ -667,6 +667,9 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
   use_complex = cfg.network.get('complex', False)
   com_momentum = cfg.network.get('com_momentum', None)
   com_shifts = cfg.network.get('com_shifts', None)
+  spatial_exchange_symmetrize = cfg.network.get(
+      'spatial_exchange_symmetrize', None
+  )
   if cfg.network.network_type == 'ferminet':
     network = networks.make_fermi_net(
         nspins,
@@ -686,9 +689,18 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         continuous_spin=use_continuous_spin,
         com_momentum=com_momentum,
         com_shifts=com_shifts,
+        spatial_exchange_symmetrize=spatial_exchange_symmetrize,
         **cfg.network.ferminet,
     )
   elif cfg.network.network_type == 'psiformer':
+    if (
+        spatial_exchange_symmetrize is not None
+        and str(spatial_exchange_symmetrize).strip().lower() != 'none'
+    ):
+      raise ValueError(
+          'spatial_exchange_symmetrize is currently supported only for '
+          'network_type="ferminet".'
+      )
     network = psiformer.make_fermi_net(
         nspins,
         charges,
@@ -898,11 +910,24 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
   pair_prob = float(cfg.mcmc.get('pair_prob', 0.0))
   pair_width_scale = float(cfg.mcmc.get('pair_width_scale', 1.0))
   pair_min_fraction = float(cfg.mcmc.get('pair_min_fraction', 2.0 / 3.0))
+  use_multiscale_pair_mcmc = bool(
+      cfg.mcmc.get('multiscale_pair_mcmc', False)
+  )
   n_e_mcmc, n_h_mcmc = mcmc._resolve_layer_counts(nspins, None)
   use_pair_mcmc = (pair_prob > 0.0) and (n_e_mcmc > 0) and (n_h_mcmc > 0)
   if use_continuous_spin and use_pair_mcmc:
     raise ValueError(
         'cfg.network.continuous_spin=True cannot be combined with '
+        'cfg.mcmc.pair_prob > 0.'
+    )
+  if use_continuous_spin and use_multiscale_pair_mcmc:
+    raise ValueError(
+        'cfg.network.continuous_spin=True cannot be combined with '
+        'cfg.mcmc.multiscale_pair_mcmc=True.'
+    )
+  if use_multiscale_pair_mcmc and pair_prob > 0.0:
+    raise ValueError(
+        'cfg.mcmc.multiscale_pair_mcmc=True cannot be combined with '
         'cfg.mcmc.pair_prob > 0.'
     )
   train_schema = ['step', 'energy', 'ewmean', 'ewvar', 'pmove']
@@ -916,6 +941,18 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         'mean_num_pairs',
         'width_normal',
         'width_pair',
+    ]
+  elif use_multiscale_pair_mcmc:
+    train_schema += [
+        'pmove_normal',
+        'pmove_rel',
+        'pmove_com',
+        'pmove_unp',
+        'mean_eh_min_dist',
+        'width_normal',
+        'width_rel',
+        'width_com',
+        'width_unp',
     ]
   elif use_continuous_spin:
     train_schema += [
@@ -1137,7 +1174,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
   pair_radius = float(cfg.mcmc.get('pair_radius', 0.0))
   pair_lattice = cfg.mcmc.get('pair_lattice', None)
   moire_cfg = cfg.system.get('moire')
-  if pair_prob > 0.0 and pair_radius <= 0.0:
+  if not use_multiscale_pair_mcmc and pair_prob > 0.0 and pair_radius <= 0.0:
     interlayer_d = 0.0
     if (
         moire_cfg is not None
@@ -1150,7 +1187,7 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       )
     if interlayer_d > 0.0:
       pair_radius = 1.5 * interlayer_d
-  if pair_prob > 0.0 and pair_lattice is None:
+  if not use_multiscale_pair_mcmc and pair_prob > 0.0 and pair_lattice is None:
     if 'moire_lattice' in cfg.system.make_local_energy_kwargs:
       pair_lattice = np.asarray(
           cfg.system.make_local_energy_kwargs['moire_lattice'],
@@ -1180,6 +1217,56 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       None if raw_joint_move_prob is None else float(raw_joint_move_prob)
   )
   spin_move_width = float(cfg.mcmc.get('spin_move_width', 0.5))
+  rel_move_prob = float(cfg.mcmc.get('rel_move_prob', 0.25))
+  com_move_prob = float(cfg.mcmc.get('com_move_prob', 0.25))
+  unpaired_move_prob = float(cfg.mcmc.get('unpaired_move_prob', 0.25))
+  rel_move_width = float(cfg.mcmc.get('rel_move_width', 0.0))
+  com_move_width = float(cfg.mcmc.get('com_move_width', 0.0))
+  unpaired_move_width = float(cfg.mcmc.get('unpaired_move_width', 0.0))
+  pair_select_radius = float(cfg.mcmc.get('pair_select_radius', 0.0))
+  pair_select_radii = cfg.mcmc.get('pair_select_radii', None)
+  unpaired_bias = float(cfg.mcmc.get('unpaired_bias', 10.0))
+  particle_masses = cfg.mcmc.get('particle_masses', None)
+  n_electrons_mcmc = cfg.mcmc.get('n_electrons', None)
+  if use_multiscale_pair_mcmc:
+    if rel_move_prob == 1.0 or com_move_prob == 1.0:
+      raise ValueError(
+          'Pure relative or COM moves can leave a collective coordinate '
+          'frozen. Mix the two or enable normal or unpaired moves.'
+      )
+    le_kw = cfg.system.make_local_energy_kwargs
+    if particle_masses is None:
+      if le_kw.get('masses') is not None:
+        raw_masses = tuple(float(m) for m in le_kw['masses'])
+        if len(raw_masses) == len(nspins):
+          particle_masses = raw_masses
+        elif len(nspins) >= 4 and len(nspins) == 2 * len(raw_masses):
+          particle_masses = tuple(m for m in raw_masses for _ in range(2))
+        elif len(raw_masses) == 2:
+          particle_masses = raw_masses
+      elif 'mass_e' in le_kw or 'mass_h' in le_kw:
+        m_e = float(le_kw.get('mass_e', 1.0))
+        m_h = float(le_kw.get('mass_h', 1.0))
+        if len(nspins) == 3 and le_kw.get('mass_q3') is not None:
+          particle_masses = (m_e, m_h, float(le_kw['mass_q3']))
+        elif len(nspins) == 6 and le_kw.get('mass_q3') is not None:
+          m_q3 = float(le_kw['mass_q3'])
+          particle_masses = (m_e, m_e, m_h, m_h, m_q3, m_q3)
+        elif len(nspins) in (2, 4):
+          particle_masses = (m_e, m_h)
+    if pair_select_radius <= 0.0 and pair_select_radii is None:
+      eps_r = float(le_kw.get('dielectric_constant', 1.0))
+      r0_est = float(le_kw.get('screening_length', 0.0))
+      if r0_est <= 0.0 and le_kw.get('r_star') is not None:
+        r0_est = float(le_kw['r_star']) / max(eps_r, 1e-12)
+      if r0_est <= 0.0 and le_kw.get('screening_lengths') is not None:
+        r0_est = max(float(x) for x in le_kw['screening_lengths'])
+      if r0_est <= 0.0 and le_kw.get('r_stars') is not None:
+        r0_est = max(float(x) for x in le_kw['r_stars']) / max(eps_r, 1e-12)
+      d_est = float(le_kw.get('interlayer_distance', 0.0))
+      pair_select_radius = max(
+          2.0 * r0_est, 1.5 * d_est, 5.0 * float(cfg.mcmc.move_width)
+      )
   mcmc_step = mcmc.make_mcmc_step(
       batch_network,
       device_batch_size,
@@ -1189,15 +1276,26 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
       ndim=cfg.system.ndim,
       lattice=cfg.system.lattice,
       nspins=nspins,
-      pair_prob=pair_prob,
+      pair_prob=0.0 if use_multiscale_pair_mcmc else pair_prob,
       pair_radius=pair_radius,
       pair_width_scale=pair_width_scale,
       pair_min_fraction=pair_min_fraction,
-      pair_lattice=pair_lattice,
-      return_stats=(use_pair_mcmc or use_continuous_spin),
+      pair_lattice=None if use_multiscale_pair_mcmc else pair_lattice,
+      return_stats=(
+          use_pair_mcmc or use_continuous_spin or use_multiscale_pair_mcmc
+      ),
       continuous_spin=use_continuous_spin,
       spin_move_prob=spin_move_prob,
       joint_move_prob=joint_move_prob,
+      multiscale_pair_mcmc=use_multiscale_pair_mcmc,
+      rel_move_prob=rel_move_prob,
+      com_move_prob=com_move_prob,
+      unpaired_move_prob=unpaired_move_prob,
+      pair_select_radius=pair_select_radius,
+      pair_select_radii=pair_select_radii,
+      unpaired_bias=unpaired_bias,
+      particle_masses=particle_masses,
+      n_electrons=n_electrons_mcmc,
   )
 
   # Construct loss and optimizer
@@ -1207,6 +1305,15 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
   ):
     with cfg.ignore_type():
       cfg.system.make_local_energy_kwargs['lattice'] = cfg.system.lattice
+  if (
+      bool(cfg.system.get('intralayer', False))
+      and 'intralayer' not in cfg.system.make_local_energy_kwargs
+      and (cfg.system.make_local_energy_fn or '').endswith(
+          'moire.hamiltonian.local_energy'
+      )
+  ):
+    with cfg.ignore_type():
+      cfg.system.make_local_energy_kwargs['intralayer'] = True
   if cfg.system.make_local_energy_fn:
     local_energy_module, local_energy_fn = (
         cfg.system.make_local_energy_fn.rsplit('.', maxsplit=1))
@@ -1417,6 +1524,10 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           pair_min_fraction * float(min(n_e_mcmc, n_h_mcmc))
       )
       w_ckpt = jnp.asarray(mcmc_width_ckpt[0], dtype=jnp.float32)
+      # A multiscale checkpoint stores four distinct proposal scales.
+      # Only the ordinary width has the same meaning in the legacy sampler.
+      if w_ckpt.shape == (4,):
+        w_ckpt = w_ckpt[0]
       if w_ckpt.ndim == 0:
         init_enabled = (
             1.0
@@ -1462,7 +1573,9 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
             or ckpt_meets_pair_threshold
         ):
           w_init = w_init.at[-1].set(1.0)
-      mcmc_width = kfac_jax.utils.replicate_all_local_devices(w_init)
+      mcmc_width = kfac_jax.utils.replicate_all_local_devices(
+          w_init, axis_name=constants.PMAP_AXIS_NAME
+      )
     else:
       w_init = mcmc.init_pair_mcmc_width(
           cfg.mcmc.move_width,
@@ -1471,12 +1584,55 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           pair_moves_enabled=(is_inference or pair_min_fraction <= 0.0),
           pair_hop_distance=pair_hop_distance,
       )
-      mcmc_width = kfac_jax.utils.replicate_all_local_devices(w_init)
+      mcmc_width = kfac_jax.utils.replicate_all_local_devices(
+          w_init, axis_name=constants.PMAP_AXIS_NAME
+      )
     pair_adapt_state = mcmc.init_pair_mcmc_adaptation_state(
         cfg.mcmc.adapt_frequency,
         pair_moves_enabled=bool(np.asarray(w_init[-1]) > 0.5),
         adapt_pair_width=(not use_interwell_pair_hops),
     )
+    ms_pair_adapt_state = None
+    cspin_adapt_state = None
+    pmoves = None
+  elif use_multiscale_pair_mcmc:
+    if mcmc_width_ckpt is not None:
+      w_ckpt = jnp.asarray(mcmc_width_ckpt[0], dtype=jnp.float32)
+      if w_ckpt.ndim == 1 and w_ckpt.shape[-1] == 4:
+        w_init = w_ckpt
+      else:
+        base_w = float(w_ckpt) if w_ckpt.ndim == 0 else float(w_ckpt[0])
+        w_init = mcmc.init_multiscale_pair_mcmc_width(
+            base_w,
+            rel_move_width=rel_move_width,
+            com_move_width=com_move_width,
+            unpaired_move_width=unpaired_move_width,
+        )
+    else:
+      w_init = mcmc.init_multiscale_pair_mcmc_width(
+          cfg.mcmc.move_width,
+          rel_move_width=rel_move_width,
+          com_move_width=com_move_width,
+          unpaired_move_width=unpaired_move_width,
+      )
+    mcmc_width = kfac_jax.utils.replicate_all_local_devices(
+        w_init, axis_name=constants.PMAP_AXIS_NAME
+    )
+    ms_pair_adapt_state = mcmc.init_multiscale_pair_mcmc_adaptation_state(
+        cfg.mcmc.adapt_frequency
+    )
+    ms_max_width = (
+        float(
+            np.max(
+                np.linalg.norm(
+                    np.asarray(cfg.system.lattice, dtype=np.float64), axis=0
+                )
+            )
+        )
+        if cfg.system.lattice is not None
+        else None
+    )
+    pair_adapt_state = None
     cspin_adapt_state = None
     pmoves = None
   elif use_continuous_spin:
@@ -1503,18 +1659,23 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         cfg.mcmc.adapt_frequency
     )
     pair_adapt_state = None
+    ms_pair_adapt_state = None
     pmoves = None
   else:
     if mcmc_width_ckpt is not None:
-      mcmc_width = kfac_jax.utils.replicate_all_local_devices(
-          mcmc_width_ckpt[0]
-      )
+      # Restoring a vector into a scalar sampler can accidentally broadcast
+      # four widths over the four spatial coordinates of an exciton.
+      w_init = jnp.asarray(mcmc_width_ckpt[0])
+      if w_init.ndim:
+        w_init = w_init[0]
     else:
-      mcmc_width = kfac_jax.utils.replicate_all_local_devices(
-          jnp.asarray(cfg.mcmc.move_width)
-      )
+      w_init = jnp.asarray(cfg.mcmc.move_width)
+    mcmc_width = kfac_jax.utils.replicate_all_local_devices(
+        w_init, axis_name=constants.PMAP_AXIS_NAME
+    )
     pmoves = np.zeros(cfg.mcmc.adapt_frequency)
     pair_adapt_state = None
+    ms_pair_adapt_state = None
     cspin_adapt_state = None
 
   if t_init == 0:
@@ -1614,6 +1775,14 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
         pair_map_reject_rate = mcmc_stats['pair_map_reject_rate'][0]
         pair_mh_reject_rate = mcmc_stats['pair_mh_reject_rate'][0]
         mean_num_pairs = mcmc_stats['mean_num_pairs'][0]
+      elif use_multiscale_pair_mcmc:
+        mcmc_stats = pmove
+        pmove = mcmc_stats['pmove'][0]
+        pmove_normal = mcmc_stats['pmove_normal'][0]
+        pmove_rel = mcmc_stats['pmove_rel'][0]
+        pmove_com = mcmc_stats['pmove_com'][0]
+        pmove_unp = mcmc_stats['pmove_unp'][0]
+        mean_eh_min_dist = mcmc_stats['mean_eh_min_dist'][0]
       elif use_continuous_spin:
         mcmc_stats = pmove
         pmove = mcmc_stats['pmove'][0]
@@ -1644,6 +1813,18 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
             pair_adapt_state,  # pyrefly: ignore[bad-argument-type]
             freeze_pair_schedule=(cfg.optim.optimizer == 'none'),
             adapt_pair_width=(not use_interwell_pair_hops),  # pyrefly: ignore[unbound-name]
+        )
+      elif use_multiscale_pair_mcmc:
+        mcmc_width, ms_pair_adapt_state = (
+            mcmc.update_multiscale_pair_mcmc_widths(
+                t,
+                mcmc_width,
+                cfg.mcmc.adapt_frequency,
+                mcmc_stats,  # pyrefly: ignore[bad-argument-type]
+                ms_pair_adapt_state,  # pyrefly: ignore[bad-argument-type]
+                freeze_adaptation=(cfg.optim.optimizer == 'none'),
+                max_width=ms_max_width,  # pyrefly: ignore[unbound-name]
+            )
         )
       elif use_continuous_spin:
         mcmc_width, cspin_adapt_state = mcmc.update_continuous_spin_mcmc_widths(
@@ -1728,6 +1909,36 @@ def train(cfg: ml_collections.ConfigDict, writer_manager=None):
           writer_kwargs['mean_num_pairs'] = np.asarray(mean_num_pairs)  # pyrefly: ignore[unbound-name]
           writer_kwargs['width_normal'] = width_normal_val
           writer_kwargs['width_pair'] = width_pair_val
+        elif use_multiscale_pair_mcmc:
+          width_normal_val = np.asarray(mcmc_width[0, 0])
+          width_rel_val = np.asarray(mcmc_width[0, 1])
+          width_com_val = np.asarray(mcmc_width[0, 2])
+          width_unp_val = np.asarray(mcmc_width[0, 3])
+          logging_str += (
+              ', pmove_n=%0.2f, pmove_rel=%0.2f, pmove_com=%0.2f, '
+              'pmove_unp=%0.2f, r_eh=%0.2f, width_n=%0.3f, width_rel=%0.3f, '
+              'width_com=%0.3f, width_unp=%0.3f'
+          )
+          logging_args += (
+              pmove_normal,  # pyrefly: ignore[unbound-name]
+              pmove_rel,  # pyrefly: ignore[unbound-name]
+              pmove_com,  # pyrefly: ignore[unbound-name]
+              pmove_unp,  # pyrefly: ignore[unbound-name]
+              mean_eh_min_dist,  # pyrefly: ignore[unbound-name]
+              width_normal_val,
+              width_rel_val,
+              width_com_val,
+              width_unp_val,
+          )
+          writer_kwargs['pmove_normal'] = np.asarray(pmove_normal)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['pmove_rel'] = np.asarray(pmove_rel)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['pmove_com'] = np.asarray(pmove_com)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['pmove_unp'] = np.asarray(pmove_unp)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['mean_eh_min_dist'] = np.asarray(mean_eh_min_dist)  # pyrefly: ignore[unbound-name]
+          writer_kwargs['width_normal'] = width_normal_val
+          writer_kwargs['width_rel'] = width_rel_val
+          writer_kwargs['width_com'] = width_com_val
+          writer_kwargs['width_unp'] = width_unp_val
         elif use_continuous_spin:
           width_pos_val = np.asarray(mcmc_width[0, 0])
           width_spin_val = np.asarray(mcmc_width[0, 1])
